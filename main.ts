@@ -1,32 +1,36 @@
-// Verdigris Vaults — the clockwork conservatory maze
+// Verdigris Vaults — the clockwork conservatory maze (v2)
 // (Node 22, standard library only). The game is this directory's game/
 // folder, plain static files a desktop browser loads offline
-// (game/index.html and its ES module, no library and no network request),
-// and this program hands it in: it copies game/ and screenshots/ from
-// beside this file to /output and writes /output/dossier.json, the summary
-// the judge reads, with the vendored make.fun library.
+// (game/index.html plus its ES modules under game/src/, no library and
+// no network request), and this program hands it in: it copies game/
+// and screenshots/ from beside this file to /output and writes
+// /output/dossier.json, the summary the judge reads, with the vendored
+// make.fun library.
 //
 // You are Wren, apprentice keeper of a clockwork glasshouse whose hedge
-// corridors re-grow every dawn. Eight wings (Seedling Gallery to the Sun
-// Gate Conservatory), each a fresh procedural maze (recursive backtracker,
-// braided with loops) under fog of war: the cartographer's map fills as
-// you walk, a brass compass and edge beacon always mark the Sun Gate (the
-// way out) but never the route. Vine gates bar the true path and brass
-// keys hide in dead ends reachable before each gate, so every maze is
-// solvable and none is trivial. Sun-pollen chains, moon orchids, lantern
-// oil and spare gears reward detours; clockwork wasps patrol and chase by
-// BFS scent, thorn traps bite and slow, steam vents erupt on a 4-second
+// corridors re-grow every dawn. Eight wings across five biomes (spring,
+// copper autumn, drowned teal, night violet, sun gold), each a fresh
+// procedural maze shown whole but veiled: uncharted hedges loom dim and
+// the cartographer's map fills in bright as you walk. A brass compass
+// always marks the Sun Gate (the way out), never the route. Vine gates
+// bar the true path and brass keys hide in dead ends reachable before
+// each gate, so every maze is solvable. Sun-seeds chain for combo score
+// and bank between wings to buy lantern/boots/compass/heart upgrades on
+// the bench; moon orchids, lantern oil and spare gears reward detours.
+// Clockwork wasps chase by BFS scent, the Brass Guardian hunts from
+// wing V, thorn traps bite and slow, steam vents erupt on a 4-second
 // cycle. Every run is timed against par and every step counted (HUD and
-// top bar, always on screen); score blends pollen chains, exploration,
-// keys, orchids, hearts and speed into an S/A/B/C keeper's rating with
-// stars and a stats ledger. Three difficulties (sight radius, wasp speed,
-// hearts, hints, score multiplier), level select with saved progress and
-// best times, ten achievements with toasts, click-to-pathfind over mapped
-// tiles, a limited golden hint trail, full-map overlay, keeper's log,
-// particles, falling petals and synthesized WebAudio (pickups, keys,
-// gates, stings, win fanfare) — no audio files, zero network requests.
+// top bar, always on screen), ending in an S/A/B/C keeper's rating,
+// stars, a stats ledger and the upgrade bench. Campaign wing-select
+// with saved stars, a daily-seed wing, three difficulties, ten
+// achievements, click-to-pathfind, a limited golden hint trail,
+// full-map overlay, pause/help handbook, keeper's log, particles and
+// synthesized WebAudio — no audio files, zero network requests.
+// Source split by job: game/src/maze.js (generation + pathfinding),
+// biomes.js (palettes), upgrades.js (the bench), audio.js (synth cues),
+// util.js (seeded RNG), game.js (gameplay, rendering, HUD, input).
 // WASD/arrows walk, Shift sprints on stamina, mouse charts paths and
-// presses the rail buttons, H hint, Tab map, P pause, R restart, M mute.
+// presses buttons, H hint, Tab map, P pause, R restart, M mute.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
