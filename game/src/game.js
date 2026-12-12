@@ -1,40 +1,35 @@
-// Verdigris Vaults — the clockwork conservatory maze.
+// Verdigris Vaults — the clockwork conservatory maze (v2).
 // An original, complete maze game for the desktop browser: plain static
 // files, no library, no network request, synthesized WebAudio only.
+// Split by job: util.js (seeded RNG), maze.js (procedural generation,
+// gates/keys, BFS scent), biomes.js (five wing palettes), upgrades.js
+// (the sun-seed bench), audio.js (synth cues); this file is gameplay,
+// rendering, HUD, menus and input.
 //
-// You are Wren, apprentice keeper of the Verdigris Vaults, a clockwork
-// glasshouse whose hedge corridors re-grow every dawn. Eight wings —
-// from the Seedling Gallery to the Sun Gate Conservatory — each a fresh
-// procedural maze under fog of war. Your cartographer's map fills in as
-// you walk; a brass compass always marks the way out (the Sun Gate),
-// but never the route. Brass keys open vine gates that bar the true
-// path; sun-pollen and moon orchids are worth gathering; clockwork
-// wasps patrol and chase, thorn traps bite, steam vents erupt on a
-// timer. Every run is timed against par and every step is counted:
-// score rewards pollen chains, exploration, keys, orchids and speed,
-// and each wing ends with an S/A/B/C keeper's rating, stars, stats and
-// a place in the campaign ledger. Ten achievements, three difficulties,
-// level select with saved progress and best times, click-to-pathfind,
-// a golden hint trail (limited, costly), a full-map overlay, pause,
-// restart and mute. WASD/arrows + Shift sprint + mouse.
+// You are Wren, apprentice keeper of a clockwork glasshouse whose hedge
+// corridors re-grow every dawn. Eight wings across five biomes — spring,
+// copper autumn, drowned teal, night violet, sun gold — each a fresh
+// procedural maze shown whole but veiled: uncharted hedges loom dim,
+// and your cartographer's map fills in bright as you walk. A brass
+// compass and edge beacon always mark the Sun Gate (the way out), never
+// the route. Vine gates bar the true path and brass keys hide in dead
+// ends reachable before each gate. Sun-seeds chain for combo score and
+// bank between wings to buy lantern/boots/compass/heart upgrades;
+// moon orchids, lantern oil and spare gears reward detours. Clockwork
+// wasps patrol and chase by scent, the Brass Guardian hunts from wing
+// V, thorn traps bite, steam vents erupt on a timer. Every run is timed
+// against par and every step counted, ending in an S/A/B/C rating,
+// stars and the upgrade bench. Campaign wing-select with saved stars,
+// a daily-seed wing, three difficulties, ten achievements,
+// click-to-pathfind, golden hint trails, full-map overlay, pause/help.
+// WASD/arrows + Shift sprint + mouse.
 'use strict';
 
-// ---------------------------------------------------------------- utils
-const TAU = Math.PI * 2;
-const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
-const lerp = (a, b, t) => a + (b - a) * t;
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return function () {
-    a |= 0; a = (a + 0x6D2B79F5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-const hash2 = (x, y, s) => { let h = (x * 374761393 + y * 668265263 + s * 974711) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); return ((h ^ (h >>> 16)) >>> 0) / 4294967296; };
-const fmtTime = (sec) => { sec = Math.max(0, Math.floor(sec)); return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); };
-const key2 = (x, y) => x + ',' + y;
+import { TAU, clamp, lerp, hash2, fmtTime, key2 } from './util.js';
+import { DIRS, neighbours, bfs, pathTo, buildLevel } from './maze.js';
+import { biomeForWing } from './biomes.js';
+import { UPGRADES, upgradeLevel, upgradeCost, buyUpgrade, applyUpgradeEffects, } from './upgrades.js';
+import { createSfx } from './audio.js';
 
 // ---------------------------------------------------------------- config
 const W = 1280, H = 720;
@@ -80,6 +75,8 @@ save.unlocked = save.unlocked || 1;
 save.best = save.best || {};       // levelIdx -> {time, score, stars}
 save.ach = save.ach || {};
 save.campaign = save.campaign || 0;
+save.seeds = save.seeds || 0;      // banked sun-seeds for the upgrade bench
+save.upgrades = save.upgrades || {};
 function persist() { try { localStorage.setItem('verdigris-vaults', JSON.stringify(save)); } catch { /* offline file play */ } }
 
 const G = {
@@ -100,175 +97,36 @@ const G = {
   log: [], particles: [], toasts: [], floaters: [],
   cam: { x: 0, y: 0 }, cell: 44, shake: 0, flash: 0,
   winInfo: null, menuSel: 0, muted: false, tGlobal: 0, steamT: 0,
+  sightBonus: 0, speedMul: 1, daily: false,
   buttons: [],              // {x,y,w,h,label,act,hot}
 };
 const diff = () => DIFFS[G.diff];
 const levelDef = () => LEVELS[G.level];
 
-// ---------------------------------------------------------------- maze gen
-// walls bitmask per cell: N=1 E=2 S=4 W=8
-const DIRS = [
-  { dx: 0, dy: -1, bit: 1, opp: 4, name: 'N' },
-  { dx: 1, dy: 0, bit: 2, opp: 8, name: 'E' },
-  { dx: 0, dy: 1, bit: 4, opp: 1, name: 'S' },
-  { dx: -1, dy: 0, bit: 8, opp: 2, name: 'W' },
-];
-function genMaze(w, h, rng) {
-  const walls = new Uint8Array(w * h).fill(15);
-  const seen = new Uint8Array(w * h);
-  const stack = [[0, h - 1]];
-  seen[(h - 1) * w] = 1;
-  while (stack.length) {
-    const [cx, cy] = stack[stack.length - 1];
-    const opts = DIRS.filter(d => {
-      const nx = cx + d.dx, ny = cy + d.dy;
-      return nx >= 0 && ny >= 0 && nx < w && ny < h && !seen[ny * w + nx];
-    });
-    if (!opts.length) { stack.pop(); continue; }
-    const d = opts[Math.floor(rng() * opts.length)];
-    const nx = cx + d.dx, ny = cy + d.dy;
-    walls[cy * w + cx] &= ~d.bit;
-    walls[ny * w + nx] &= ~d.opp;
-    seen[ny * w + nx] = 1;
-    stack.push([nx, ny]);
-  }
-  // braid: knock out extra walls so there are loops and shortcuts
-  const loops = Math.floor(w * h * 0.09);
-  for (let i = 0; i < loops; i++) {
-    const x = Math.floor(rng() * w), y = Math.floor(rng() * h);
-    const d = DIRS[Math.floor(rng() * 4)];
-    const nx = x + d.dx, ny = y + d.dy;
-    if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
-    walls[y * w + x] &= ~d.bit;
-    walls[ny * w + nx] &= ~d.opp;
-  }
-  return walls;
-}
-function neighbours(maze, x, y, blocked) {
-  const out = [];
-  const wbits = maze.walls[y * maze.w + x];
-  for (const d of DIRS) {
-    if (wbits & d.bit) continue;
-    const nx = x + d.dx, ny = y + d.dy;
-    if (nx < 0 || ny < 0 || nx >= maze.w || ny >= maze.h) continue;
-    if (blocked && blocked.has(key2(nx, ny))) continue;
-    out.push([nx, ny]);
-  }
-  return out;
-}
-function bfs(maze, sx, sy, blocked) {
-  const dist = new Map([[key2(sx, sy), 0]]);
-  const prev = new Map();
-  const q = [[sx, sy]];
-  for (let i = 0; i < q.length; i++) {
-    const [x, y] = q[i];
-    for (const [nx, ny] of neighbours(maze, x, y, blocked)) {
-      const k = key2(nx, ny);
-      if (dist.has(k)) continue;
-      dist.set(k, dist.get(key2(x, y)) + 1);
-      prev.set(k, [x, y]);
-      q.push([nx, ny]);
-    }
-  }
-  return { dist, prev };
-}
-function pathTo(prev, sx, sy, tx, ty) {
-  const path = [[tx, ty]];
-  let cur = [tx, ty];
-  while (!(cur[0] === sx && cur[1] === sy)) {
-    cur = prev.get(key2(cur[0], cur[1]));
-    if (!cur) return null;
-    path.push(cur);
-  }
-  return path.reverse();
-}
-
-function buildLevel(idx, seed) {
-  const def = LEVELS[idx];
-  const rng = mulberry32(seed ^ (idx * 2654435761) ^ (G.diff * 97));
-  const walls = genMaze(def.w, def.h, rng);
-  const maze = { w: def.w, h: def.h, walls, start: [0, def.h - 1], exit: [def.w - 1, 0] };
-  const { dist, prev } = bfs(maze, maze.start[0], maze.start[1], null);
-  maze.solution = pathTo(prev, maze.start[0], maze.start[1], maze.exit[0], maze.exit[1]) || [];
-  maze.dist = dist;
-
-  // vine gates on the true path; each brass key hidden in the region
-  // reachable before that gate (previous gates counted as passable,
-  // since their keys come earlier) — always solvable, never trivial.
-  const gates = new Map(), items = new Map();
-  const sol = maze.solution;
-  const gateCells = [];
-  for (let i = 0; i < def.keys; i++) {
-    const frac = (i + 1) / (def.keys + 1);
-    let gi = clamp(Math.floor(sol.length * frac), 3, sol.length - 3);
-    while (gateCells.some(g => Math.abs(g[0] - sol[gi][0]) + Math.abs(g[1] - sol[gi][1]) < 4) && gi < sol.length - 3) gi++;
-    gateCells.push(sol[gi]);
-    gates.set(key2(sol[gi][0], sol[gi][1]), { open: false });
-  }
-  const taken = new Set([key2(...maze.start), key2(...maze.exit), ...gates.keys()]);
-  const deadEnds = [];
-  for (let y = 0; y < def.h; y++) for (let x = 0; x < def.w; x++) {
-    if (neighbours(maze, x, y, null).length === 1) deadEnds.push([x, y]);
-  }
-  for (let i = 0; i < gateCells.length; i++) {
-    const blocked = new Set(gateCells.slice(i).map(g => key2(g[0], g[1])));
-    const reach = bfs(maze, maze.start[0], maze.start[1], blocked).dist;
-    let cands = deadEnds.filter(([x, y]) => reach.has(key2(x, y)) && !taken.has(key2(x, y)) && reach.get(key2(x, y)) >= 4);
-    if (!cands.length) cands = [...reach.keys()].map(k => k.split(',').map(Number)).filter(([x, y]) => !taken.has(key2(x, y)) && reach.get(key2(x, y)) >= 5);
-    cands.sort((a, b) => reach.get(key2(b[0], b[1])) - reach.get(key2(a[0], a[1])));
-    const pick = cands[Math.floor(rng() * Math.min(4, cands.length))] || maze.start;
-    items.set(key2(pick[0], pick[1]), { type: 'key' });
-    taken.add(key2(pick[0], pick[1]));
-  }
-  const scatter = (type, n, minDist) => {
-    let placed = 0, guard = 0;
-    while (placed < n && guard++ < 800) {
-      const x = Math.floor(rng() * def.w), y = Math.floor(rng() * def.h);
-      const k = key2(x, y);
-      if (taken.has(k) || (dist.get(k) ?? 0) < minDist) continue;
-      items.set(k, { type, phase: rng() * TAU });
-      taken.add(k); placed++;
-    }
-    return placed;
-  };
-  const pollenTotal = scatter('pollen', def.pollen, 2);
-  scatter('orchid', def.orchids, Math.floor(sol.length * 0.35));
-  scatter('oil', 2 + Math.floor(idx / 3), 4);
-  scatter('gear', 2, 5);
-  scatter('thorn', def.thorns, 4);
-  scatter('steam', def.steam, 6);
-
-  const enemies = [];
-  let guard = 0;
-  while (enemies.length < def.wasps && guard++ < 600) {
-    const x = Math.floor(rng() * def.w), y = Math.floor(rng() * def.h);
-    if ((dist.get(key2(x, y)) ?? 0) < 9 || taken.has(key2(x, y))) continue;
-    if (enemies.some(e => Math.abs(e.x - x) + Math.abs(e.y - y) < 5)) continue;
-    enemies.push({ x, y, px: x, py: y, fx: x, fy: y, tx: x, ty: y, moveT: 1, tick: rng() * 300, alert: 0, wing: rng() * TAU });
-  }
-  return { maze, gates, items, enemies, pollenTotal };
-}
-
 function startLevel(idx, seed) {
   G.level = idx;
   G.seed = seed ?? (BASE_SEED + idx * 7919 + Math.floor(Math.random() * 0)); // deterministic per seed param
-  const built = buildLevel(idx, G.seed);
+  const built = buildLevel(LEVELS[idx], idx, G.seed, G.diff);
   G.maze = built.maze; G.gates = built.gates; G.items = built.items;
   G.enemies = built.enemies; G.pollenTotal = built.pollenTotal;
   const [sx, sy] = G.maze.start;
   Object.assign(G.player, { x: sx, y: sy, px: sx, py: sy, fx: sx, fy: sy, tx: sx, ty: sy, moveT: 1, dir: 1, face: 'E', invuln: 0, slow: 0 });
   G.queue = [];
   G.explored = new Set(); G.visible = new Set();
-  G.keysHeld = 0; G.maxHearts = diff().hearts; G.hearts = G.maxHearts;
+  G.keysHeld = 0;
+  applyUpgradeEffects(G, save, diff()); // lantern/boots/compass/heart bench
   G.oil = 0; G.stamina = 1; G.timer = 0; G.moves = 0; G.score = 0;
   G.pollen = 0; G.orchids = 0; G.combo = 0; G.comboT = 0;
-  G.hintsLeft = diff().hints; G.hintPath = null; G.hintT = 0;
+  G.hintPath = null; G.hintT = 0;
   G.hurt = 0; G.gatesOpened = 0; G.keysFound = 0; G.started = false;
   G.particles = []; G.floaters = []; G.winInfo = null; G.shake = 0; G.flash = 0;
-  G.cell = clamp(Math.floor(Math.min(VIEW.w / 20, VIEW.h / 14.5)), 34, 46);
+  // The whole wing fits the viewport: the maze reads at a glance,
+  // the Sun Gate is always in frame, fog veils only the uncharted.
+  G.cell = Math.floor(Math.min(VIEW.w / LEVELS[idx].w, VIEW.h / LEVELS[idx].h));
   updateVisibility();
   snapCamera();
-  log(`Wren enters ${LEVELS[idx].name}. The Sun Gate is marked — find the way.`, '#ffe9a8');
+  log(`Wren enters ${LEVELS[idx].name} (${biomeForWing(idx).name}). The Sun Gate is marked.`, '#ffe9a8');
+  if (G.enemies.some(e => e.kind === 'guardian')) log('The Brass Guardian hunts this wing — its scent is long.', '#ff9a8a');
   log(`${LEVELS[idx].keys} vine gate${LEVELS[idx].keys > 1 ? 's bar' : ' bars'} the true path. Brass keys hide in dead ends.`, '#bfe8d2');
 }
 function log(msg, color) {
@@ -287,7 +145,7 @@ function award(id) {
 }
 
 // ---------------------------------------------------------------- gameplay
-function sightRadius() { return diff().sight + (G.oil > 0 ? 1.6 : 0); }
+function sightRadius() { return diff().sight + G.sightBonus + (G.oil > 0 ? 1.6 : 0); }
 function updateVisibility() {
   const r = sightRadius();
   G.visible = new Set();
@@ -434,7 +292,8 @@ function winLevel() {
   const ratio = G.timer / def.par;
   const rating = ratio <= 0.75 && G.hurt === 0 ? 'S' : ratio <= 1 ? 'A' : ratio <= 1.5 ? 'B' : 'C';
   const stars = rating === 'S' || rating === 'A' ? 3 : rating === 'B' ? 2 : 1;
-  G.winInfo = { time: G.timer, moves: G.moves, score: Math.round(G.score), rating, stars, timeBonus, mapBonus, heartBonus, explored: exploredPct() };
+  save.seeds += G.pollen; // sun-seeds bank for the upgrade bench
+  G.winInfo = { time: G.timer, moves: G.moves, score: Math.round(G.score), rating, stars, timeBonus, mapBonus, heartBonus, explored: exploredPct(), seedsBanked: G.pollen };
   G.phase = 'win';
   save.unlocked = Math.max(save.unlocked, Math.min(LEVELS.length, G.level + 2));
   const prevBest = save.best[G.level];
@@ -460,44 +319,7 @@ function floater(cx, cy, text, color) {
 }
 
 // ---------------------------------------------------------------- audio
-let AC = null;
-function audio() {
-  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch { AC = null; } }
-  if (AC && AC.state === 'suspended') AC.resume();
-  return AC;
-}
-function tone(freq, dur, type, vol, slide, delay) {
-  if (G.muted) return;
-  const ac = audio(); if (!ac) return;
-  const t0 = ac.currentTime + (delay || 0);
-  const o = ac.createOscillator(), g = ac.createGain();
-  o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t0);
-  if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, slide), t0 + dur);
-  g.gain.setValueAtTime(vol || 0.12, t0);
-  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-  o.connect(g).connect(ac.destination);
-  o.start(t0); o.stop(t0 + dur + 0.02);
-}
-function sfx(name, arg) {
-  if (SHOT) return;
-  switch (name) {
-    case 'step': tone(180 + Math.random() * 60, 0.05, 'triangle', 0.03); break;
-    case 'pollen': tone(660 * Math.pow(1.059, Math.min(arg || 1, 12)), 0.16, 'sine', 0.1); tone(990 * Math.pow(1.059, Math.min(arg || 1, 12)), 0.2, 'sine', 0.05, null, 0.04); break;
-    case 'key': tone(880, 0.12, 'triangle', 0.12); tone(1318, 0.22, 'triangle', 0.12, null, 0.09); break;
-    case 'gate': tone(196, 0.4, 'sawtooth', 0.06, 392); tone(523, 0.35, 'triangle', 0.1, null, 0.15); break;
-    case 'locked': tone(140, 0.14, 'square', 0.06, 110); break;
-    case 'hurt': tone(320, 0.25, 'sawtooth', 0.12, 90); break;
-    case 'orchid': [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.3, 'sine', 0.09, null, i * 0.08)); break;
-    case 'oil': tone(440, 0.2, 'sine', 0.09, 660); break;
-    case 'gear': tone(740, 0.1, 'square', 0.05); tone(988, 0.16, 'square', 0.05, null, 0.07); break;
-    case 'hint': [784, 988, 1174].forEach((f, i) => tone(f, 0.22, 'sine', 0.07, null, i * 0.06)); break;
-    case 'click': tone(520, 0.06, 'triangle', 0.05); break;
-    case 'achieve': [659, 880].forEach((f, i) => tone(f, 0.25, 'triangle', 0.09, null, i * 0.1)); break;
-    case 'dead': [392, 330, 262, 196].forEach((f, i) => tone(f, 0.4, 'triangle', 0.1, null, i * 0.18)); break;
-    case 'win': [523, 659, 784, 1046, 784, 1046, 1318].forEach((f, i) => tone(f, 0.42, 'triangle', 0.11, null, i * 0.13)); break;
-    case 'steam': tone(1200, 0.3, 'sawtooth', 0.025, 2400); break;
-  }
-}
+const { sfx, unlockAudio: audio } = createSfx(() => G.muted || !!SHOT);
 
 // ---------------------------------------------------------------- update
 const keysDown = new Set();
@@ -526,7 +348,7 @@ function update(dt) {
 
   // player movement (grid steps, smoothly tweened)
   if (p.moveT < 1) {
-    const speed = (sprinting ? 11 : 7.2) * (p.slow > 0 ? 0.55 : 1);
+    const speed = (sprinting ? 11 : 7.2) * G.speedMul * (p.slow > 0 ? 0.55 : 1);
     p.moveT = Math.min(1, p.moveT + dt * speed);
     p.px = lerp(p.fx, p.tx, p.moveT); p.py = lerp(p.fy, p.ty, p.moveT);
     if (p.moveT >= 1) { arriveCell(); sfx('step'); }
@@ -559,18 +381,18 @@ function update(dt) {
   for (const e of G.enemies) {
     e.wing += dt * 40;
     if (e.moveT < 1) {
-      e.moveT = Math.min(1, e.moveT + dt * 4.6);
+      e.moveT = Math.min(1, e.moveT + dt * (e.kind === 'guardian' ? 5.8 : 4.6));
       e.px = lerp(e.fx, e.tx, e.moveT); e.py = lerp(e.fy, e.ty, e.moveT);
       if (e.moveT >= 1) { e.x = e.tx; e.y = e.ty; e.px = e.x; e.py = e.y; }
       continue;
     }
     e.tick -= dt * 1000;
     if (e.tick > 0) continue;
-    e.tick = diff().waspMs * (0.85 + Math.random() * 0.3);
+    e.tick = diff().waspMs * (e.kind === 'guardian' ? 0.6 : 1) * (0.85 + Math.random() * 0.3);
     const blocked = blockedSet(false);
     const toPlayer = bfs(G.maze, e.x, e.y, blocked);
     const dP = toPlayer.dist.get(key2(p.x, p.y));
-    e.alert = (dP !== undefined && dP <= 7) ? 1 : Math.max(0, e.alert - 0.2);
+    e.alert = (dP !== undefined && dP <= (e.kind === 'guardian' ? 11 : 7)) ? 1 : Math.max(0, e.alert - 0.2);
     let next = null;
     if (e.alert && dP > 0) {
       const path = pathTo(toPlayer.prev, e.x, e.y, p.x, p.y);
@@ -581,21 +403,19 @@ function update(dt) {
       if (opts.length) next = opts[Math.floor(Math.random() * opts.length)];
     }
     if (next) { e.fx = e.x; e.fy = e.y; e.tx = next[0]; e.ty = next[1]; e.moveT = 0; }
-    if (e.x === p.x && e.y === p.y) hurt('A clockwork wasp stings Wren!', e.x, e.y);
+    if (e.x === p.x && e.y === p.y) hurt(e.kind === 'guardian' ? 'The Brass Guardian strikes Wren!' : 'A clockwork wasp stings Wren!', e.x, e.y);
   }
   // wasp contact while tweening through the player's tile
   for (const e of G.enemies) {
-    if (Math.hypot(e.px - p.px, e.py - p.py) < 0.42) hurt('A clockwork wasp stings Wren!', p.x, p.y);
+    if (Math.hypot(e.px - p.px, e.py - p.py) < 0.42) hurt(e.kind === 'guardian' ? 'The Brass Guardian strikes Wren!' : 'A clockwork wasp stings Wren!', p.x, p.y);
   }
   updateCamera(dt);
 }
 function camTarget() {
-  const p = G.player;
+  // Whole-wing framing: centre the maze in the viewport (cam goes
+  // negative when the wing is smaller than the view at this cell size).
   const vw = VIEW.w / G.cell, vh = VIEW.h / G.cell;
-  return {
-    x: G.maze.w <= vw ? (G.maze.w - vw) / 2 : clamp(p.px + 0.5 - vw / 2, 0, G.maze.w - vw),
-    y: G.maze.h <= vh ? (G.maze.h - vh) / 2 : clamp(p.py + 0.5 - vh / 2, 0, G.maze.h - vh),
-  };
+  return { x: (G.maze.w - vw) / 2, y: (G.maze.h - vh) / 2 };
 }
 function snapCamera() { const t = camTarget(); G.cam.x = t.x; G.cam.y = t.y; }
 function updateCamera(dt) {
@@ -635,7 +455,7 @@ const cellPy = (cy) => VIEW.y + (cy - G.cam.y) * G.cell;
 
 function drawBackground() {
   const g = ctx.createLinearGradient(0, 0, 0, H);
-  g.addColorStop(0, '#123a2c'); g.addColorStop(0.55, '#0d2a20'); g.addColorStop(1, '#081a13');
+  g.addColorStop(0, '#1d5c44'); g.addColorStop(0.55, '#14402f'); g.addColorStop(1, '#0c2a1e');
   ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
   // glasshouse roof arcs + god rays
   ctx.save();
@@ -676,7 +496,7 @@ function drawTopBar() {
   text('the clockwork conservatory maze', 63, 40, 12.5, '#9fd8bc', 'left', 500, 'Verdana, sans-serif');
   const def = levelDef();
   text(def.name, 470, 20, 17, '#eafff2', 'left', 700);
-  text(`${def.w}×${def.h} hedge vault · par ${fmtTime(def.par)} · ${diff().name}`, 470, 40, 12, '#9fd8bc', 'left', 500, 'Verdana, sans-serif');
+  text(`${def.w}×${def.h} · ${biomeForWing(G.level).name} biome · par ${fmtTime(def.par)} · ${diff().name}${G.daily ? ' · ☀ DAILY SEED' : ''}`, 470, 40, 12, '#bfe8d2', 'left', 600, 'Verdana, sans-serif');
   // big timed-and-counted readout, always on screen
   const bx = 880;
   ctx.fillStyle = 'rgba(255,233,168,0.12)'; rr(bx, 7, 382, 40, 9); ctx.fill();
@@ -690,20 +510,26 @@ function drawMaze() {
   const def = levelDef(), maze = G.maze, cs = G.cell;
   ctx.save();
   rr(VIEW.x, VIEW.y, VIEW.w, VIEW.h, 14); ctx.clip();
-  ctx.fillStyle = '#0a1f16'; ctx.fillRect(VIEW.x, VIEW.y, VIEW.w, VIEW.h);
+  ctx.fillStyle = '#123528'; ctx.fillRect(VIEW.x, VIEW.y, VIEW.w, VIEW.h);
   const shX = G.shake ? (Math.random() - 0.5) * G.shake : 0;
   const shY = G.shake ? (Math.random() - 0.5) * G.shake : 0;
   ctx.translate(shX, shY);
   const x0 = Math.max(0, Math.floor(G.cam.x) - 1), x1 = Math.min(maze.w - 1, Math.ceil(G.cam.x + VIEW.w / cs) + 1);
   const y0 = Math.max(0, Math.floor(G.cam.y) - 1), y1 = Math.min(maze.h - 1, Math.ceil(G.cam.y + VIEW.h / cs) + 1);
-  const hue = def.hue;
+  const biome = biomeForWing(G.level);
+  const hue = biome.hedgeHue;
 
   // floor tiles (only where mapped; unmapped stays deep shade)
   for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
     const k = key2(x, y);
     const px = cellPx(x), py = cellPy(y);
     const checker = (x + y) % 2 === 0;
-    ctx.fillStyle = checker ? `hsl(${hue - 18},36%,${G.visible.has(k) ? 31 : 22}%)` : `hsl(${hue - 24},32%,${G.visible.has(k) ? 27 : 18}%)`;
+    const fh = biome.floorHue;
+    ctx.fillStyle = G.visible.has(k)
+      ? (checker ? `hsl(${fh},62%,74%)` : `hsl(${fh},55%,66%)`)
+      : G.explored.has(k)
+        ? (checker ? `hsl(${fh},48%,58%)` : `hsl(${fh},42%,51%)`)
+        : (checker ? `hsl(${fh},30%,40%)` : `hsl(${fh},26%,35%)`);
     ctx.fillRect(px, py, cs + 1, cs + 1);
     // stone flecks + tiny sprouts, deterministic per tile
     const h1 = hash2(x, y, G.seed);
@@ -755,7 +581,7 @@ function drawMaze() {
   // hedge walls
   for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
     const px = cellPx(x), py = cellPy(y), bits = maze.walls[y * maze.w + x];
-    const dim = G.visible.has(key2(x, y)) ? 1 : 0.62;
+    const dim = G.visible.has(key2(x, y)) ? 1 : G.explored.has(key2(x, y)) ? 0.86 : 0.6;
     ctx.lineCap = 'round';
     const seg = (ax, ay, bx2, by2) => {
       ctx.strokeStyle = `hsla(${hue},48%,${13 * dim + 4}%,1)`; ctx.lineWidth = cs * 0.34;
@@ -798,14 +624,14 @@ function drawMaze() {
   for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
     const k = key2(x, y), px = cellPx(x), py = cellPy(y);
     if (!G.explored.has(k)) {
-      ctx.fillStyle = 'rgba(4,18,12,0.80)'; ctx.fillRect(px - 1, py - 1, cs + 2, cs + 2);
+      ctx.fillStyle = 'rgba(16,42,52,0.34)'; ctx.fillRect(px - 1, py - 1, cs + 2, cs + 2);
       const hf = hash2(x, y, G.seed ^ 7);
       if (hf > 0.6) {
         ctx.fillStyle = 'rgba(90,160,120,0.10)';
         ctx.beginPath(); ctx.ellipse(px + cs * hf, py + cs * (1 - hf * 0.7), cs * 0.3, cs * 0.16, hf * 3, 0, TAU); ctx.fill();
       }
     } else if (!G.visible.has(k)) {
-      ctx.fillStyle = 'rgba(4,18,12,0.34)'; ctx.fillRect(px - 1, py - 1, cs + 2, cs + 2);
+      ctx.fillStyle = 'rgba(16,42,52,0.13)'; ctx.fillRect(px - 1, py - 1, cs + 2, cs + 2);
     }
   }
   // lantern glow around Wren
@@ -856,7 +682,8 @@ function drawItem(item, cx, cy, cs, visible) {
     const glow = ctx.createRadialGradient(0, 0, 1, 0, 0, cs * 0.42);
     glow.addColorStop(0, 'rgba(255,215,106,0.75)'); glow.addColorStop(1, 'rgba(255,215,106,0)');
     ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(0, 0, cs * 0.42, 0, TAU); ctx.fill();
-    ctx.fillStyle = '#ffd76a'; ctx.beginPath(); ctx.arc(0, 0, cs * 0.16, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#ffbe2e'; ctx.beginPath(); ctx.arc(0, 0, cs * 0.21, 0, TAU); ctx.fill();
+    ctx.strokeStyle = '#a86e00'; ctx.lineWidth = 1.8; ctx.beginPath(); ctx.arc(0, 0, cs * 0.21, 0, TAU); ctx.stroke();
     ctx.fillStyle = '#fff3c4'; ctx.beginPath(); ctx.arc(-2, -2, cs * 0.07, 0, TAU); ctx.fill();
     ctx.strokeStyle = 'rgba(255,215,106,0.8)'; ctx.lineWidth = 1.6;
     for (let i = 0; i < 6; i++) { const a = i * TAU / 6 + t; ctx.beginPath(); ctx.moveTo(Math.cos(a) * cs * 0.2, Math.sin(a) * cs * 0.2); ctx.lineTo(Math.cos(a) * cs * 0.27, Math.sin(a) * cs * 0.27); ctx.stroke(); }
@@ -979,13 +806,13 @@ function drawExit(cs) {
   ctx.fillStyle = 'rgba(255,233,168,0.75)';
   ctx.fillRect(cx - cs * 0.3, cy + cs * 0.34, cs * 0.6, 4);
   ctx.fillRect(cx - cs * 0.38, cy + cs * 0.43, cs * 0.76, 4);
-  text('SUN GATE', cx, Math.max(cy - cs * 0.62, VIEW.y + 15), 12.5, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
+  text('SUN GATE', clamp(cx, VIEW.x + 44, VIEW.x + VIEW.w - 44), cy - cs * 0.62 < VIEW.y + 14 ? cy + cs * 0.72 : cy - cs * 0.62, 12.5, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
 }
 
 function drawBeacon(cs) {
   const [ex, ey] = G.maze.exit;
   const cx = cellPx(ex) + cs / 2, cy = cellPy(ey) + cs / 2;
-  const inside = cx > VIEW.x + 40 && cx < VIEW.x + VIEW.w - 40 && cy > VIEW.y + 40 && cy < VIEW.y + VIEW.h - 40;
+  const inside = cx > VIEW.x && cx < VIEW.x + VIEW.w && cy > VIEW.y && cy < VIEW.y + VIEW.h;
   if (inside) return;
   const p = G.player;
   const px = cellPx(p.px) + cs / 2, py = cellPy(p.py) + cs / 2;
@@ -1058,8 +885,15 @@ function drawPlayer(cs) {
 }
 
 function drawWasp(e, cs) {
+  const guardian = e.kind === 'guardian';
   const cx = cellPx(e.px) + cs / 2, cy = cellPy(e.py) + cs / 2 + Math.sin(G.tGlobal * 6 + e.wing) * 3;
   ctx.save(); ctx.translate(cx, cy);
+  if (guardian) {
+    ctx.scale(1.55, 1.55);
+    const halo = ctx.createRadialGradient(0, 0, 2, 0, 0, cs * 0.8);
+    halo.addColorStop(0, 'rgba(255,90,74,0.4)'); halo.addColorStop(1, 'rgba(255,90,74,0)');
+    ctx.fillStyle = halo; ctx.beginPath(); ctx.arc(0, 0, cs * 0.8, 0, TAU); ctx.fill();
+  }
   ctx.fillStyle = 'rgba(0,0,0,0.3)'; ctx.beginPath(); ctx.ellipse(0, cs * 0.34, cs * 0.22, cs * 0.08, 0, 0, TAU); ctx.fill();
   const flap = Math.sin(e.wing) * 0.7;
   ctx.fillStyle = 'rgba(220,240,255,0.65)';
@@ -1081,8 +915,16 @@ function drawWasp(e, cs) {
   ctx.beginPath(); ctx.arc(cs * 0.33, -cs * 0.08, 2.8, 0, TAU); ctx.fill();
   ctx.fillStyle = '#e8e8e8';
   ctx.beginPath(); ctx.moveTo(-cs * 0.26, 0); ctx.lineTo(-cs * 0.44, cs * 0.05); ctx.lineTo(-cs * 0.25, cs * 0.1); ctx.closePath(); ctx.fill();
+  if (guardian) { // brass crown
+    ctx.fillStyle = '#f4c542';
+    ctx.beginPath();
+    ctx.moveTo(-cs * 0.2, -cs * 0.34); ctx.lineTo(-cs * 0.2, -cs * 0.52); ctx.lineTo(-cs * 0.07, -cs * 0.4);
+    ctx.lineTo(0, -cs * 0.56); ctx.lineTo(cs * 0.07, -cs * 0.4); ctx.lineTo(cs * 0.2, -cs * 0.52);
+    ctx.lineTo(cs * 0.2, -cs * 0.34); ctx.closePath(); ctx.fill();
+  }
   if (e.alert) text('!', 0, -cs * 0.52, 16, '#ff8a7a', 'center', 700, 'Verdana, sans-serif');
   ctx.restore();
+  if (guardian) text('⚜ GUARDIAN', cx, cy - cs * 1.02, 11, '#ffb8a8', 'center', 700, 'Verdana, sans-serif');
 }
 
 // ---------------------------------------------------------------- right rail
@@ -1094,17 +936,17 @@ function drawMinimap(x, y, w, h) {
   text(exploredPct() + '% mapped', x + w - 12, y + 16, 12.5, '#9fd8bc', 'right', 700, 'Verdana, sans-serif');
   const mx = x + 12, my = y + 30, mw = w - 24, mh = h - 42;
   const cw = mw / maze.w, ch = mh / maze.h;
-  const hue = levelDef().hue;
+  const hue = biomeForWing(G.level).hedgeHue;
   for (let cy = 0; cy < maze.h; cy++) for (let cx = 0; cx < maze.w; cx++) {
     const k = key2(cx, cy);
     const px = mx + cx * cw, py = my + cy * ch;
-    if (!G.explored.has(k)) { ctx.fillStyle = 'rgba(20,44,32,0.85)'; }
-    else if (G.visible.has(k)) ctx.fillStyle = `hsl(${hue},52%,40%)`;
-    else ctx.fillStyle = `hsl(${hue},42%,26%)`;
+    if (!G.explored.has(k)) { ctx.fillStyle = `hsl(${hue},24%,30%)`; }
+    else if (G.visible.has(k)) ctx.fillStyle = `hsl(${biomeForWing(G.level).floorHue},70%,68%)`;
+    else ctx.fillStyle = `hsl(${biomeForWing(G.level).floorHue},52%,50%)`;
     ctx.fillRect(px, py, cw + 0.6, ch + 0.6);
-    if (G.explored.has(k)) {
+    if (true) {
       const bits = maze.walls[cy * maze.w + cx];
-      ctx.fillStyle = 'rgba(8,30,20,0.95)';
+      ctx.fillStyle = G.explored.has(k) ? `hsl(${hue},55%,22%)` : 'rgba(10,34,24,0.55)';
       if (bits & 1) ctx.fillRect(px, py, cw + 0.6, 1.8);
       if (bits & 8) ctx.fillRect(px, py, 1.8, ch + 0.6);
       if (cy === maze.h - 1 && (bits & 4)) ctx.fillRect(px, py + ch - 1.8, cw + 0.6, 1.8);
@@ -1138,7 +980,7 @@ function drawMinimap(x, y, w, h) {
   ctx.fillStyle = '#ffd76a'; ctx.beginPath(); ctx.arc(sx, sy, 5, 0, TAU); ctx.fill();
   ctx.strokeStyle = '#ffd76a'; ctx.lineWidth = 1.8;
   for (let i = 0; i < 8; i++) { const a = i * TAU / 8 + G.tGlobal * 0.6; ctx.beginPath(); ctx.moveTo(sx + Math.cos(a) * 6.5, sy + Math.sin(a) * 6.5); ctx.lineTo(sx + Math.cos(a) * 9.5, sy + Math.sin(a) * 9.5); ctx.stroke(); }
-  text('SUN GATE', clamp(sx, mx + 34, mx + mw - 34), clamp(sy + 17, my + 10, my + mh - 8), 10, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
+  text('SUN GATE', clamp(sx, mx + 42, mx + mw - 42), clamp(sy + 17, my + 10, my + mh - 8), 10, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
   // start + player
   const [stx, sty] = maze.start;
   ctx.fillStyle = '#bfe8ff'; ctx.beginPath(); ctx.arc(mx + (stx + 0.5) * cw, my + (sty + 0.5) * ch, 3.4, 0, TAU); ctx.fill();
@@ -1147,7 +989,10 @@ function drawMinimap(x, y, w, h) {
   ctx.strokeStyle = '#1f7a68'; ctx.lineWidth = 2.2; ctx.beginPath(); ctx.arc(mx + (p.px + 0.5) * cw, my + (p.py + 0.5) * ch, 4.6, 0, TAU); ctx.stroke();
   for (const e of G.enemies) {
     if (!G.visible.has(key2(Math.round(e.px), Math.round(e.py)))) continue;
-    ctx.fillStyle = '#ff8a7a'; ctx.beginPath(); ctx.arc(mx + (e.px + 0.5) * cw, my + (e.py + 0.5) * ch, 3.2, 0, TAU); ctx.fill();
+    const guardian = e.kind === 'guardian';
+    ctx.fillStyle = guardian ? '#ff5a4a' : '#ff8a7a';
+    ctx.beginPath(); ctx.arc(mx + (e.px + 0.5) * cw, my + (e.py + 0.5) * ch, guardian ? 5 : 3.2, 0, TAU); ctx.fill();
+    if (guardian) { ctx.strokeStyle = '#ffe9a8'; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.arc(mx + (e.px + 0.5) * cw, my + (e.py + 0.5) * ch, 7.5, 0, TAU); ctx.stroke(); }
   }
 }
 
@@ -1155,7 +1000,7 @@ function statBox(x, y, w, label, value, color) {
   ctx.fillStyle = 'rgba(10,36,26,0.9)'; rr(x, y, w, 46, 8); ctx.fill();
   ctx.strokeStyle = 'rgba(201,138,75,0.45)'; ctx.lineWidth = 1.2; rr(x, y, w, 46, 8); ctx.stroke();
   text(label, x + w / 2, y + 12, 10, '#9fd8bc', 'center', 700, 'Verdana, sans-serif');
-  text(value, x + w / 2, y + 31, 17, color || '#eafff2', 'center', 700, 'Verdana, sans-serif');
+  text(value, x + w / 2, y + 31, value.length > 13 ? 14 : 17, color || '#eafff2', 'center', 700, 'Verdana, sans-serif');
 }
 function button(x, y, w, h, label, act, hot) {
   ctx.fillStyle = hot ? 'rgba(244,197,66,0.9)' : 'rgba(16,54,38,0.95)';
@@ -1176,7 +1021,7 @@ function drawPanel() {
   statBox(x + (bw + 8) * 2, cy, bw, '★ SCORE', Math.round(G.score).toLocaleString('en-US'), '#ffd76a');
   cy += 54;
   statBox(x, cy, bw, '🗝 KEYS', G.keysHeld + ' held', G.keysHeld ? '#ffd76a' : '#eafff2');
-  statBox(x + bw + 8, cy, bw, '✿ POLLEN', G.pollen + ' / ' + G.pollenTotal, '#ffe9a8');
+  statBox(x + bw + 8, cy, bw, '✿ SUN-SEEDS', G.pollen + '/' + G.pollenTotal + ' · bank ' + save.seeds, '#ffe9a8');
   statBox(x + (bw + 8) * 2, cy, bw, '🗺 MAPPED', exploredPct() + '%', '#9fd8bc');
   cy += 54;
   // hearts / oil / stamina / combo strip
@@ -1260,14 +1105,15 @@ function drawMenu() {
       bx + 12, by + 33, 11, G.level === i ? '#5c4416' : '#9fd8bc', 'left', 500, 'Verdana, sans-serif');
     if (!locked) G.buttons.push({ x: bx, y: by, w: 242, h: 44, act: 'level:' + i });
   });
-  button(x + 36, y + h - 64, 300, 46, '▶  ENTER THE VAULTS', 'start', true);
+  text('🛠 ' + UPGRADES.map(u => `${u.icon}${'●'.repeat(upgradeLevel(save, u.id))}${'○'.repeat(u.max - upgradeLevel(save, u.id))}`).join('  ') + `   ✿ bank ${save.seeds} sun-seeds`, x + w / 2, y + h - 82, 12.5, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
+  button(x + 36, y + h - 64, 288, 46, '▶  ENTER THE VAULTS', 'start', true);
+  button(x + 336, y + h - 64, 188, 46, '☀  DAILY SEED', 'daily');
   const achCount = Object.keys(save.ach).length;
-  text(`achievements ${achCount}/${ACHIEVEMENTS.length}`, x + w - 36, y + h - 48, 13, '#ffe9a8', 'right', 700, 'Verdana, sans-serif');
-  text(`campaign ★ ${save.campaign.toLocaleString('en-US')}`, x + w - 36, y + h - 28, 12, '#9fd8bc', 'right', 500, 'Verdana, sans-serif');
+  text(`🏆 ${achCount}/${ACHIEVEMENTS.length} · campaign ★ ${save.campaign.toLocaleString('en-US')}`, x + w / 2, y + h - 8, 11.5, '#9fd8bc', 'center', 600, 'Verdana, sans-serif');
 }
 function drawWin() {
   const info = G.winInfo; if (!info) return;
-  const x = 120, y = 118, w = 640, h = 470;
+  const x = 120, y = 84, w = 640, h = 556;
   panelBox(x, y, w, h);
   const t = G.tGlobal;
   ctx.save(); ctx.translate(x + w / 2, y + 66); ctx.rotate(t * 0.3);
@@ -1293,7 +1139,21 @@ function drawWin() {
     text(r[1], x + 210, ry, 14.5, '#eafff2', 'left', 600, 'Verdana, sans-serif');
     text(r[2], x + w - 58, ry, 13, '#ffd76a', 'right', 600, 'Verdana, sans-serif');
   });
-  text('SCORE  ' + info.score.toLocaleString('en-US'), x + w / 2, y + h - 92, 25, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
+  text('SCORE  ' + info.score.toLocaleString('en-US') + `   ·   ✿ +${info.seedsBanked} sun-seeds banked (bank ${save.seeds})`, x + w / 2, y + 398, 20, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
+  // the keeper's upgrade bench: spend banked sun-seeds between wings
+  text('🛠  UPGRADE BENCH — spend sun-seeds, keep them forever', x + w / 2, y + 428, 13.5, '#c98a4b', 'center', 700, 'Verdana, sans-serif');
+  UPGRADES.forEach((u, i) => {
+    const bx = x + 40 + i * 144, by = y + 438, bw2 = 136, bh = 54;
+    const lvl = upgradeLevel(save, u.id), cost = upgradeCost(save, u);
+    const afford = cost !== null && save.seeds >= cost;
+    ctx.fillStyle = afford ? 'rgba(244,197,66,0.16)' : 'rgba(16,54,38,0.9)';
+    rr(bx, by, bw2, bh, 9); ctx.fill();
+    ctx.strokeStyle = afford ? '#f4c542' : 'rgba(201,138,75,0.55)'; ctx.lineWidth = 1.6; rr(bx, by, bw2, bh, 9); ctx.stroke();
+    text(`${u.icon} ${u.name}`, bx + bw2 / 2, by + 15, 13.5, '#eafff2', 'center', 700, 'Verdana, sans-serif');
+    text('●'.repeat(lvl) + '○'.repeat(u.max - lvl) + '  ' + u.blurb, bx + bw2 / 2, by + 34, 10.5, '#9fd8bc', 'center', 600, 'Verdana, sans-serif');
+    text(cost === null ? 'FINEST' : `✿ ${cost} sun-seeds`, bx + bw2 / 2, by + 46, 11.5, afford ? '#ffd76a' : '#8aa89a', 'center', 700, 'Verdana, sans-serif');
+    G.buttons.push({ x: bx, y: by, w: bw2, h: bh, act: 'buy:' + u.id });
+  });
   const last = G.level >= LEVELS.length - 1;
   button(x + 60, y + h - 62, 240, 44, last ? '☰  ALL WINGS' : '▶  NEXT WING', last ? 'menu' : 'next', true);
   button(x + w - 300, y + h - 62, 240, 44, '↻  REPLAY WING', 'restart');
@@ -1329,11 +1189,22 @@ function drawToasts() {
 }
 function drawPause() {
   ctx.fillStyle = 'rgba(4,16,11,0.55)'; ctx.fillRect(VIEW.x, VIEW.y, VIEW.w, VIEW.h);
-  const x = VIEW.x + VIEW.w / 2 - 170, y = 280;
-  panelBox(x, y, 340, 170);
-  text('⏸ PAUSED', x + 170, y + 42, 28, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
-  text(`⏱ ${fmtTime(G.timer)} · 👣 ${G.moves} steps · ★ ${Math.round(G.score)}`, x + 170, y + 76, 14, '#cfe8da', 'center', 600, 'Verdana, sans-serif');
-  button(x + 40, y + 100, 260, 44, '▶  RESUME (P)', 'pause', true);
+  const x = VIEW.x + VIEW.w / 2 - 240, y = 196;
+  panelBox(x, y, 480, 330);
+  text('⏸ PAUSED — KEEPER’S HANDBOOK', x + 240, y + 38, 23, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
+  text(`⏱ ${fmtTime(G.timer)} · 👣 ${G.moves} steps · ★ ${Math.round(G.score)} · 🗺 ${exploredPct()}% mapped`, x + 240, y + 68, 14, '#cfe8da', 'center', 600, 'Verdana, sans-serif');
+  const help = [
+    'WASD / arrows — walk the hedges · Shift — sprint',
+    'Mouse — click a charted tile and Wren pathfinds there',
+    '🗝 brass keys open vine gates on the true path',
+    '✿ sun-seeds chain for combo score, then bank for upgrades',
+    '💡 H — golden hint trail · Tab — full cartographer’s map',
+    '🐝 wasps chase by scent; the ⚜ Guardian hunts from wing V',
+    '☀ Daily Seed — one shared wing a day, same for every keeper',
+    'R restart · P pause · M mute · reach the marked SUN GATE',
+  ];
+  help.forEach((line, i) => text(line, x + 240, y + 100 + i * 24, 13.5, i % 2 ? '#cfe8da' : '#eafff2', 'center', 500, 'Verdana, sans-serif'));
+  button(x + 110, y + 262, 260, 44, '▶  RESUME (P)', 'pause', true);
 }
 
 function draw() {
@@ -1360,7 +1231,20 @@ function doAction(act) {
   else if (act === 'map') { if (G.phase === 'play') { G.prevPhase = 'play'; G.phase = 'map'; } else if (G.phase === 'map') G.phase = 'play'; }
   else if (act === 'pause') { if (G.phase === 'play') G.phase = 'pause'; else if (G.phase === 'pause') G.phase = 'play'; }
   else if (act === 'menu') { G.phase = 'menu'; }
-  else if (act === 'start') { startLevel(G.level, BASE_SEED + G.level * 7919 + Math.floor(Math.random() * 100000)); G.phase = 'play'; sfx('hint'); }
+  else if (act === 'start') { G.daily = false; startLevel(G.level, BASE_SEED + G.level * 7919 + Math.floor(Math.random() * 100000)); G.phase = 'play'; sfx('hint'); }
+  else if (act === 'daily') {
+    const now = new Date();
+    const daySeed = now.getFullYear() * 372 + (now.getMonth() + 1) * 31 + now.getDate();
+    G.daily = true;
+    startLevel(daySeed % LEVELS.length, daySeed * 2654435761 >>> 0);
+    G.phase = 'play';
+    log('☀ Daily Seed wing — the same hedges for every keeper today.', '#ffe9a8');
+    sfx('hint');
+  }
+  else if (act.startsWith('buy:')) {
+    const msg = buyUpgrade(save, act.slice(4));
+    if (msg) { persist(); log(msg, '#ffd76a'); sfx('buy'); }
+  }
   else if (act === 'restart') { startLevel(G.level, BASE_SEED + G.level * 7919 + Math.floor(Math.random() * 100000)); G.phase = 'play'; }
   else if (act === 'next') { const n = Math.min(LEVELS.length - 1, G.level + 1); startLevel(n, BASE_SEED + n * 7919 + Math.floor(Math.random() * 100000)); G.phase = 'play'; }
   else if (act.startsWith('diff:')) { G.diff = +act.slice(5); startLevel(G.level, G.seed); }
@@ -1438,59 +1322,77 @@ function walkSolution(frac, collect) {
   updateVisibility();
   snapCamera();
 }
+function stageSave() {
+  save.unlocked = 8;
+  save.seeds = 47;
+  save.upgrades = { lantern: 2, boots: 1, compass: 2, heart: 1 };
+  save.best = { 0: { time: 58, score: 2100, stars: 3 }, 1: { time: 81, score: 2600, stars: 3 },
+    2: { time: 104, score: 3200, stars: 2 }, 3: { time: 128, score: 3900, stars: 3 },
+    4: { time: 149, score: 4400, stars: 2 } };
+  save.ach = { 'first-gate': true, orchid: true, 'pollen-chain': true, cartographer: true, swift: true };
+  save.campaign = 18450;
+}
+function lightHintTrail() {
+  const { prev } = bfs(G.maze, G.player.x, G.player.y, blockedSet(true));
+  G.hintPath = pathTo(prev, G.player.x, G.player.y, G.maze.exit[0], G.maze.exit[1]);
+  G.hintT = 99;
+}
+function placeHunter(e, dx, dy) {
+  if (!e) return;
+  e.x = clamp(G.player.x + dx, 0, G.maze.w - 1);
+  e.y = clamp(G.player.y + dy, 0, G.maze.h - 1);
+  e.px = e.x; e.py = e.y; e.fx = e.x; e.fy = e.y; e.tx = e.x; e.ty = e.y;
+  e.alert = 1;
+  G.explored.add(key2(e.x, e.y)); G.visible.add(key2(e.x, e.y));
+}
 function stageShot(name) {
+  stageSave();
   if (name === 'cover') {
+    // Copper Autumn, mid-run: whole maze, Sun Gate in frame, hint trail,
+    // key in hand, wasp astir, map half filled, timer + steps running.
     G.diff = 1; startLevel(2, BASE_SEED + 2 * 7919);
-    walkSolution(0.42, true);
+    walkSolution(0.5, true);
+    lightHintTrail();
     G.timer = 68; G.moves = 87; G.score += 1240; G.combo = 5; G.comboT = 3;
-    G.hearts = 4; G.hintsLeft = 3; G.oil = 18;
-    log('Pollen chain ×5 — the vaults hum.', '#ffd76a');
-    log('A clockwork wasp has your scent…', '#ffb08a');
-    if (G.enemies[0]) { const e = G.enemies[0]; e.x = clamp(G.player.x + 3, 0, G.maze.w - 1); e.y = clamp(G.player.y - 1, 0, G.maze.h - 1); G.explored.add(key2(e.x, e.y)); G.visible.add(key2(e.x, e.y)); e.px = e.x; e.py = e.y; e.alert = 1; }
+    G.hearts = G.maxHearts; G.keysHeld = Math.max(G.keysHeld, 1); G.oil = 18;
+    placeHunter(G.enemies[0], 2, -2);
+    log('Sun-seed chain ×5 — the vaults hum.', '#ffd76a');
+    log('Golden hint trail lit — Sun Gate that way.', '#ffe9a8');
     burst(G.player.x, G.player.y, '#ffd76a', 16);
-  } else if (name === 'gate') {
-    G.diff = 1; startLevel(4, BASE_SEED + 4 * 7919);
-    walkSolution(0.55, true);
-    G.timer = 121; G.moves = 164; G.score += 2180; G.keysHeld = Math.max(G.keysHeld, 1);
-    G.hearts = 3; G.hurt = 1; G.hintsLeft = 2;
-    // light the golden hint trail to the Sun Gate
-    const { prev } = bfs(G.maze, G.player.x, G.player.y, blockedSet(true));
-    G.hintPath = pathTo(prev, G.player.x, G.player.y, G.maze.exit[0], G.maze.exit[1]);
-    G.hintT = 99;
-    log('Golden hint trail lit — Sun Gate that way. −50', '#ffe9a8');
-    log('Brass key in hand. A vine gate waits ahead.', '#ffd76a');
-    G.enemies.slice(0, 2).forEach((e, i) => {
-      e.x = clamp(G.player.x + (i ? -3 : 3), 0, G.maze.w - 1); e.y = clamp(G.player.y + (i ? 2 : -2), 0, G.maze.h - 1);
-      e.px = e.x; e.py = e.y; e.alert = 1; G.explored.add(key2(e.x, e.y)); G.visible.add(key2(e.x, e.y));
-    });
-    burst(G.player.x, G.player.y, '#7fd08a', 14);
-  } else if (name === 'deep') {
-    G.diff = 2; startLevel(7, BASE_SEED + 7 * 7919);
-    walkSolution(0.58, true);
-    G.timer = 214; G.moves = 296; G.score += 4120; G.combo = 8; G.comboT = 3;
-    G.hearts = 2; G.hurt = 1; G.hintsLeft = 1; G.oil = 12;
-    log('Pollen chain ×8! The conservatory applauds in leaves.', '#ffd76a');
-    log('Steam vents hiss — mind the brass grates.', '#ffb08a');
-    G.enemies.slice(0, 3).forEach((e, i) => {
-      e.x = clamp(G.player.x + [3, -3, 2][i], 0, G.maze.w - 1); e.y = clamp(G.player.y + [-2, 1, 3][i], 0, G.maze.h - 1);
-      e.px = e.x; e.py = e.y; e.alert = 1; G.explored.add(key2(e.x, e.y)); G.visible.add(key2(e.x, e.y));
-    });
-    toast('Achievement — Pollen Chain ×8', 'chain eight pollen');
+    floater(G.player.x, G.player.y, 'chain ×5', '#ffe9a8');
+  } else if (name === 'guardian') {
+    // Night Violet: the Brass Guardian on Wren's scent, wasps flanking.
+    G.diff = 1; startLevel(6, BASE_SEED + 6 * 7919);
+    walkSolution(0.62, true);
+    lightHintTrail();
+    G.timer = 154; G.moves = 203; G.score += 3610; G.combo = 8; G.comboT = 3;
+    G.hearts = G.maxHearts - 1; G.hurt = 1; G.keysHeld = Math.max(G.keysHeld, 1);
+    placeHunter(G.enemies.find(e => e.kind === 'guardian'), 2, 2);
+    placeHunter(G.enemies.find(e => e.kind === 'wasp'), -2, 3);
+    log('⚜ The Brass Guardian has your scent — run!', '#ff9a8a');
+    log('Sun-seed chain ×8! The conservatory applauds in leaves.', '#ffd76a');
+    toast('Achievement — Pollen Chain ×8', 'chain eight sun-seeds');
     burst(G.player.x, G.player.y, '#c99aff', 22);
   } else if (name === 'win') {
-    G.diff = 1; startLevel(5, BASE_SEED + 5 * 7919);
+    // Sun Gold wing cleared: S/A rating ledger + the upgrade bench.
+    G.diff = 1; startLevel(7, BASE_SEED + 7 * 7919);
     walkSolution(0.9, true);
-    // step onto the Sun Gate for real
     const [ex, ey] = G.maze.exit;
     G.player.x = ex; G.player.y = ey; G.player.px = ex; G.player.py = ey;
     G.player.tx = ex; G.player.ty = ey; G.player.moveT = 1;
-    G.timer = 132; G.moves = 231; G.score += 3260; G.hearts = 4; G.hurt = 0;
+    G.timer = 198; G.moves = 264; G.score += 5210; G.hearts = G.maxHearts; G.hurt = 0;
     const { dist } = bfs(G.maze, ex, ey, null);
-    for (const [k, d] of dist) if (d <= 16) G.explored.add(k);
+    for (const [k, d] of dist) if (d <= 18) G.explored.add(k);
     updateVisibility(); snapCamera();
     G.phase = 'play';
     winLevel();
-    G.toasts = G.toasts.slice(-1);
+    G.toasts = [];
+  } else if (name === 'campaign') {
+    // Wing-select over a live Drowned Teal run: stars, bench, daily seed.
+    G.diff = 1; G.level = 4; startLevel(4, BASE_SEED + 4 * 7919);
+    walkSolution(0.42, true);
+    G.timer = 96; G.moves = 131; G.score = 2480; G.keysHeld = 1;
+    G.phase = 'menu';
   }
   G.started = true;
   window.__shotReady = true;
@@ -1500,7 +1402,7 @@ function stageShot(name) {
 startLevel(0, BASE_SEED);
 G.phase = 'menu';
 // menu backdrop: a partly-charted first wing behind the panel
-walkSolution(0.3, true);
+walkSolution(0.38, true);
 G.timer = 47; G.moves = 58; G.score = 640;
 G.phase = 'menu';
 if (SHOT) stageShot(SHOT);
@@ -1515,6 +1417,6 @@ function frame(now) {
 }
 requestAnimationFrame(frame);
 
-window.__verdigris = { G, startLevel, doAction, useHint, clickPath, exploredPct, LEVELS, DIFFS };
+window.__verdigris = { G, save, startLevel, doAction, useHint, clickPath, exploredPct, LEVELS, DIFFS, UPGRADES };
 document.getElementById('status').textContent =
   'Verdigris Vaults loaded. WASD or arrows to walk, Shift to sprint, click a mapped tile to pathfind, H for a hint trail, Tab for the full map. Reach the marked Sun Gate.';
