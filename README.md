@@ -16,12 +16,16 @@ A complete, original maze game for the desktop browser. No install, no network �
 - **Clockwork wasps** patrol the vaults and chase by scent (BFS) when you stray close — red eyes and a "!" mean run. From wing V the crowned **Brass Guardian** hunts with a longer scent and a faster stride. **Thorn traps** bite and slow you. **Steam vents** hiss a warning, then erupt on a 4-second cycle. Hearts are precious; lose them all and the vaults fold shut.
 - **H** — light a golden **hint trail** to the Sun Gate (limited, −50; it warns when a locked gate bars the route). **Tab** — full cartographer's map. **P** pause + keeper's handbook · **R** restart wing · **M** mute.
 - **☀ Daily Seed** — one shared wing a day, the same hedges for every keeper.
+- **🌀 Moon portals** — paired glowing rings (cyan A, violet B from wing V) join distant corridors: step in, step out at the twin. Optional shortcuts, never required; click-paths and hint trails walk around them unless you target the ring itself.
+- **🌱 Old Bramble's quests** — the gardener waits mid-wing (look for the **!**) with a quest that rotates by wing: gather sun-seeds, chart 70% of the wing, or find moon orchids. Talk, do it, come back for ★400, a restored heart and banked seeds. The quest tracker and objective ribbon always show progress.
+- **📖 Relic herbarium** — twelve named relics (Glass Rose, Copper Acorn, Moon Pearl, Crown Orchid…) hide three to a wing, worth ★250 each. **C** opens the persistent album: collected relics inked in colour, the rest still silhouettes. The campaign menu shows the album strip.
+- **🌸 Glasshouse weather** — turns every 30 seconds and bends real rules: Petal Rain holds combo chains twice as long, Sunbeam widens lantern sight, Glass Mist thins it, Pollen Breeze refills sprint stamina fast. Shown in the rail, the objective ribbon and across the maze itself.
 
 ## The keeper's ledger
 
 - **Three difficulties** — Seedling / Gardener / Master Pruner — change sight radius, wasp speed, hearts, hints and score multiplier (×1 / ×1.5 / ×2.2).
 - **Score** blends sun-seed chains, orchids, keys, gates, exploration, hearts kept and time under par, ending each wing with an **S/A/B/C keeper's rating**, stars, a full stats ledger (time vs par, steps, seeds, mapped %, gates, bonuses itemised) and the **upgrade bench**.
-- **Campaign wing-select** with locked wings, saved progress, best times/scores/stars, bench levels, seed bank and a campaign total (localStorage). **Ten achievements** — Cartographer (map 90%), Pollen Chain ×8, Untouched, Swift Keeper, Sun Gate Keeper… — with toast popups.
+- **Campaign wing-select** with locked wings, saved progress, best times/scores/stars, bench levels, seed bank and a campaign total (localStorage). **Fourteen achievements** — Cartographer (map 90%), Pollen Chain ×8, Moon Walker, Bramble's Friend, Relic Hunter, Herbarium Complete… — with toast popups.
 - A live **keeper's log** narrates keys, gates, stings and chains; the rail shows map %, time/par, steps, score, keys, sun-seeds + bank, hearts, oil, stamina, combo, hints, orchids and gates at a glance.
 - **Synthesized sound** — sun-seed chimes that rise with your chain, key/gate/hurt/orchid/hint/bench cues, the Guardian's low buzz and a win fanfare, all WebAudio, no audio files. Falling petals, god rays through the glasshouse roof, hedge blossoms, particles and floating score text throughout. **Zero network requests.**
 
@@ -32,10 +36,11 @@ A complete, original maze game for the desktop browser. No install, no network �
 - `game/src/maze.js` — procedural maze generation, gate/key placement, BFS pathfinding, wasp + Guardian spawning
 - `game/src/biomes.js` — the five wing palettes
 - `game/src/upgrades.js` — the sun-seed upgrade bench
+- `game/src/systems.js` — v3 systems: the twelve-relic herbarium, Old Bramble's quests, glasshouse weather
 - `game/src/audio.js` — synthesized WebAudio cues
 - `game/src/util.js` — seeded RNG and small helpers
 - `main.ts` — Node 22 entry: copies `game/` + `screenshots/` to `/output` and writes `dossier.json` via `vendor/makefun-game.ts` (copied from the kit unchanged)
 - `serve.ts` — tiny static server for local play
-- `screenshots/` — four real renders: mid-run in the Copper Palm Court, the Brass Guardian hunting in the Night Violet Spiral, the Sun Gate rating + upgrade bench, and the campaign wing-select with daily seed
+- `screenshots/` — four real renders: mid-run in the Copper Palm Court with moon portal, Old Bramble's quest dialogue and petal rain; the Brass Guardian hunting through glass mist in the Night Violet Spiral; the Sun Gate rating ledger (relics + quest) and upgrade bench; and the campaign wing-select with herbarium album strip and daily seed
 
 Built by an AI agent for make.fun's "Make the best maze game" bounty ($100, 50 paid places). MIT licensed.
