@@ -1,4 +1,4 @@
-// Verdigris Vaults — the clockwork conservatory maze (v2).
+// Verdigris Vaults — the clockwork conservatory maze (v3).
 // An original, complete maze game for the desktop browser: plain static
 // files, no library, no network request, synthesized WebAudio only.
 // Split by job: util.js (seeded RNG), maze.js (procedural generation,
@@ -22,7 +22,14 @@
 // stars and the upgrade bench. Campaign wing-select with saved stars,
 // a daily-seed wing, three difficulties, ten achievements,
 // click-to-pathfind, golden hint trails, full-map overlay, pause/help.
-// WASD/arrows + Shift sprint + mouse.
+// v3: moon-portal pairs join distant corridors (step in, step out at
+// the twin ring), Old Bramble the gardener waits mid-wing with a quest
+// (gather seeds / chart the wing / find orchids) and pays score, a
+// heart and banked seeds, twelve named relics hide three to a wing
+// for the persistent herbarium album (C), and glasshouse weather turns
+// every 30s — petal rain holds combos, sunbeams widen sight, mist
+// thins it, pollen breeze refills stamina.
+// WASD/arrows + Shift sprint + mouse · C herbarium album.
 'use strict';
 
 import { TAU, clamp, lerp, hash2, fmtTime, key2 } from './util.js';
@@ -30,6 +37,7 @@ import { DIRS, neighbours, bfs, pathTo, buildLevel } from './maze.js';
 import { biomeForWing } from './biomes.js';
 import { UPGRADES, upgradeLevel, upgradeCost, buyUpgrade, applyUpgradeEffects, } from './upgrades.js';
 import { createSfx } from './audio.js';
+import { RELICS, WEATHERS, questFor, QUEST_REWARD } from './systems.js';
 
 // ---------------------------------------------------------------- config
 const W = 1280, H = 720;
@@ -61,6 +69,10 @@ const ACHIEVEMENTS = [
   ['three-keys', 'Three Keys', 'hold three brass keys'],
   ['half-vaults', 'Half the Vaults', 'clear four wings'],
   ['sun-gate', 'Sun Gate Keeper', 'clear the Conservatory'],
+  ['portal', 'Moon Walker', 'step through a moon portal'],
+  ['quest', 'Bramble’s Friend', 'finish a gardener quest'],
+  ['relic', 'Relic Hunter', 'ink a relic into the album'],
+  ['album-full', 'Herbarium Complete', 'collect all twelve relics'],
 ];
 
 // ---------------------------------------------------------------- state
@@ -77,6 +89,7 @@ save.ach = save.ach || {};
 save.campaign = save.campaign || 0;
 save.seeds = save.seeds || 0;      // banked sun-seeds for the upgrade bench
 save.upgrades = save.upgrades || {};
+save.album = save.album || {};   // relic id -> true (herbarium)
 function persist() { try { localStorage.setItem('verdigris-vaults', JSON.stringify(save)); } catch { /* offline file play */ } }
 
 const G = {
@@ -98,6 +111,8 @@ const G = {
   cam: { x: 0, y: 0 }, cell: 44, shake: 0, flash: 0,
   winInfo: null, menuSel: 0, muted: false, tGlobal: 0, steamT: 0,
   sightBonus: 0, speedMul: 1, daily: false,
+  relicsFound: 0, portalCd: 0, quest: null, dialog: null,
+  weatherIdx: 0, weatherT: 0,
   buttons: [],              // {x,y,w,h,label,act,hot}
 };
 const diff = () => DIFFS[G.diff];
@@ -119,6 +134,9 @@ function startLevel(idx, seed) {
   G.pollen = 0; G.orchids = 0; G.combo = 0; G.comboT = 0;
   G.hintPath = null; G.hintT = 0;
   G.hurt = 0; G.gatesOpened = 0; G.keysFound = 0; G.started = false;
+  G.relicsFound = 0; G.portalCd = 0; G.dialog = null;
+  G.quest = { ...questFor(idx, G.pollenTotal, LEVELS[idx].orchids), accepted: false, rewarded: false };
+  G.weatherIdx = idx % WEATHERS.length; G.weatherT = 0;
   G.particles = []; G.floaters = []; G.winInfo = null; G.shake = 0; G.flash = 0;
   // The whole wing fits the viewport: the maze reads at a glance,
   // the Sun Gate is always in frame, fog veils only the uncharted.
@@ -128,6 +146,8 @@ function startLevel(idx, seed) {
   log(`Wren enters ${LEVELS[idx].name} (${biomeForWing(idx).name}). The Sun Gate is marked.`, '#ffe9a8');
   if (G.enemies.some(e => e.kind === 'guardian')) log('The Brass Guardian hunts this wing — its scent is long.', '#ff9a8a');
   log(`${LEVELS[idx].keys} vine gate${LEVELS[idx].keys > 1 ? 's bar' : ' bars'} the true path. Brass keys hide in dead ends.`, '#bfe8d2');
+  log(`🌱 Old Bramble waits in the hedges — quest: ${G.quest.label.toLowerCase()}.`, '#b8e8a8');
+  log(`${weather().icon} ${weather().name}: ${weather().blurb}. Moon portals join distant corridors.`, '#bfe8ff');
 }
 function log(msg, color) {
   G.log.unshift({ msg, color: color || '#cfe8da', t: G.tGlobal });
@@ -145,7 +165,54 @@ function award(id) {
 }
 
 // ---------------------------------------------------------------- gameplay
-function sightRadius() { return diff().sight + G.sightBonus + (G.oil > 0 ? 1.6 : 0); }
+const weather = () => WEATHERS[G.weatherIdx];
+function sightRadius() {
+  const w = weather().id;
+  return Math.max(2.4, diff().sight + G.sightBonus + (G.oil > 0 ? 1.6 : 0)
+    + (w === 'sunbeam' ? 0.9 : w === 'mist' ? -0.8 : 0));
+}
+function questProgress() {
+  if (!G.quest) return 0;
+  if (G.quest.kind === 'seeds') return Math.min(G.pollen, G.quest.target);
+  if (G.quest.kind === 'map') return Math.min(exploredPct(), G.quest.target);
+  return Math.min(G.orchids, G.quest.target);
+}
+const questDone = () => !!G.quest && questProgress() >= G.quest.target;
+function talkToNpc() {
+  const q = G.quest;
+  if (!q) return;
+  if (!q.accepted) {
+    q.accepted = true;
+    G.dialog = { title: '🌱 OLD BRAMBLE, GARDENER', t: 8,
+      body: `“Wren! Mind the wasps. ${q.label} for me, then come back —`,
+      sub: `reward: ★${QUEST_REWARD.score} · ♥ +1 · ✿ +${QUEST_REWARD.bankedSeeds} banked seeds. Portals? Step in, mind the dizzy.”` };
+    log(`Quest accepted: ${q.label}. Return to Old Bramble when done.`, '#b8e8a8');
+    sfx('talk');
+  } else if (questDone() && !q.rewarded) {
+    q.rewarded = true;
+    const pts = Math.round(QUEST_REWARD.score * diff().scoreMul);
+    G.score += pts;
+    G.hearts = Math.min(G.maxHearts, G.hearts + QUEST_REWARD.hearts);
+    save.seeds += QUEST_REWARD.bankedSeeds; persist();
+    G.dialog = { title: '🌱 OLD BRAMBLE, GARDENER', t: 8,
+      body: `“Splendid keeping! ${q.label} — done and dusted.`,
+      sub: `★ +${pts} · ♥ restored · ✿ +${QUEST_REWARD.bankedSeeds} seeds banked. The vaults approve.”` };
+    log(`Quest complete: ${q.label}. +${pts}, heart restored, seeds banked.`, '#b8e8a8');
+    floater(G.player.x, G.player.y, 'QUEST ★ +' + pts, '#b8e8a8');
+    burst(G.player.x, G.player.y, '#7fd08a', 30);
+    sfx('quest'); award('quest');
+  } else if (q.rewarded) {
+    G.dialog = { title: '🌱 OLD BRAMBLE, GARDENER', t: 6,
+      body: '“Sun Gate’s that way, keeper. Mind the Guardian’s crown.”',
+      sub: 'Quest complete — the herbarium album (C) remembers your relics.' };
+    sfx('talk');
+  } else {
+    G.dialog = { title: '🌱 OLD BRAMBLE, GARDENER', t: 7,
+      body: `“${q.label} — you’re at ${questProgress()}/${q.target}. Keep going, Wren.”`,
+      sub: `Reward on return: ★${QUEST_REWARD.score} · ♥ +1 · ✿ +${QUEST_REWARD.bankedSeeds} banked seeds.` };
+    sfx('talk');
+  }
+}
 function updateVisibility() {
   const r = sightRadius();
   G.visible = new Set();
@@ -233,6 +300,34 @@ function arriveCell() {
       G.items.delete(k);
       hurt('Thorn trap! The hedge bites back.', p.x, p.y);
       p.slow = 1.6;
+    } else if (item.type === 'relic') {
+      G.items.delete(k); G.relicsFound++;
+      const relic = RELICS.find(r => r.id === item.relic) || RELICS[0];
+      const fresh = !save.album[relic.id];
+      save.album[relic.id] = true; persist();
+      const pts = Math.round(250 * mul);
+      G.score += pts;
+      floater(p.x, p.y, `${relic.icon} ${relic.name.toUpperCase()} +${pts}`, '#ffb8d8');
+      log(`Relic found: ${relic.icon} ${relic.name} — ${relic.note}. Album ${Object.keys(save.album).length}/${RELICS.length}. +${pts}`, '#ffb8d8');
+      burst(p.x, p.y, '#ffb8d8', 30); burst(p.x, p.y, '#ffd76a', 16);
+      sfx('relic'); award('relic');
+      if (fresh && Object.keys(save.album).length >= RELICS.length) award('album-full');
+    } else if (item.type === 'portal') {
+      if (G.portalCd <= 0 && item.twin) {
+        const [tx2, ty2] = item.twin.split(',').map(Number);
+        burst(p.x, p.y, item.pair ? '#c99aff' : '#7fe8d8', 34);
+        p.x = tx2; p.y = ty2; p.px = tx2; p.py = ty2;
+        p.fx = tx2; p.fy = ty2; p.tx = tx2; p.ty = ty2; p.moveT = 1;
+        G.queue = []; G.portalCd = 2.5;
+        G.score += Math.round(25 * mul);
+        floater(tx2, ty2, 'MOON PORTAL', '#bfe8ff');
+        log('Moon portal! The hedges fold — Wren steps out at the twin ring.', '#bfe8ff');
+        burst(tx2, ty2, item.pair ? '#c99aff' : '#7fe8d8', 34);
+        sfx('portal'); award('portal');
+        updateVisibility();
+      }
+    } else if (item.type === 'npc') {
+      talkToNpc();
     } else if (item.type === 'steam') {
       // standing on a vent when it erupts hurts; checked in update
     }
@@ -255,7 +350,9 @@ function hurt(msg, x, y) {
 function useHint() {
   if (G.phase !== 'play') return;
   if (G.hintsLeft <= 0) { log('No hint trails left. Find a spare gear.', '#ffb08a'); sfx('locked'); return; }
-  let { prev } = bfs(G.maze, G.player.x, G.player.y, blockedSet(true));
+  const hintBlocked = blockedSet(true);
+  for (const [k, it] of G.items) if (it.type === 'portal') hintBlocked.add(k); // hint routes walk, not teleport
+  let { prev } = bfs(G.maze, G.player.x, G.player.y, hintBlocked);
   let path = pathTo(prev, G.player.x, G.player.y, G.maze.exit[0], G.maze.exit[1]);
   let needsKey = false;
   if (!path) { // every route is gated: chart it anyway, warn about the key
@@ -275,6 +372,8 @@ function clickPath(tx, ty) {
   if (G.phase !== 'play') return;
   if (!G.explored.has(key2(tx, ty))) { log('That tile is unmapped — walk closer first.', '#ffb08a'); return; }
   const blocked = blockedSet(true);
+  // click-paths walk the hedges; only step into a portal when it is the target
+  for (const [k, it] of G.items) if (it.type === 'portal' && k !== key2(tx, ty)) blocked.add(k);
   const { prev } = bfs(G.maze, G.player.x, G.player.y, blocked);
   const path = pathTo(prev, G.player.x, G.player.y, tx, ty);
   if (!path || path.length < 2) { if (!path) log('No mapped route there yet.', '#ffb08a'); return; }
@@ -332,19 +431,28 @@ function update(dt) {
   G.particles = G.particles.filter(p => p.t < p.life);
   for (const f of G.floaters) f.t += dt;
   G.floaters = G.floaters.filter(f => f.t < 1.6);
+  if (G.dialog) { G.dialog.t -= dt; if (G.dialog.t <= 0) G.dialog = null; }
+  G.portalCd = Math.max(0, G.portalCd - dt);
   G.shake = Math.max(0, G.shake - dt * 22);
   G.flash = Math.max(0, G.flash - dt);
   if (G.phase !== 'play') return;
 
   if (G.started) G.timer += dt;
   if (G.oil > 0) { G.oil -= dt; if (G.oil <= 0) updateVisibility(); }
-  if (G.comboT > 0) { G.comboT -= dt; if (G.comboT <= 0) G.combo = 0; }
+  if (G.comboT > 0) { G.comboT -= dt * (weather().id === 'petals' ? 0.5 : 1); if (G.comboT <= 0) G.combo = 0; }
+  G.weatherT += dt;
+  if (G.weatherT >= 30) {
+    G.weatherT = 0;
+    G.weatherIdx = (G.weatherIdx + 1) % WEATHERS.length;
+    log(`${weather().icon} Weather turns: ${weather().name} — ${weather().blurb}.`, '#bfe8ff');
+    sfx('weather'); updateVisibility();
+  }
   if (G.hintT > 0) { G.hintT -= dt; if (G.hintT <= 0) G.hintPath = null; }
   const p = G.player;
   p.invuln = Math.max(0, p.invuln - dt);
   p.slow = Math.max(0, p.slow - dt);
   const sprinting = (keysDown.has('shift')) && G.stamina > 0.02;
-  G.stamina = clamp(G.stamina + (sprinting && p.moveT < 1 ? -dt * 0.45 : dt * 0.3), 0, 1);
+  G.stamina = clamp(G.stamina + (sprinting && p.moveT < 1 ? -dt * 0.45 : dt * (weather().id === 'breeze' ? 0.65 : 0.3)), 0, 1);
 
   // player movement (grid steps, smoothly tweened)
   if (p.moveT < 1) {
@@ -562,10 +670,11 @@ function drawMaze() {
       ctx.beginPath(); ctx.arc(cellPx(hx) + cs / 2, cellPy(hy) + cs / 2, 4.6 + 2.2 * pulse, 0, TAU); ctx.fill();
     }
   }
-  // items
+  // items (portals, relics and Old Bramble draw after the hedges, below)
   for (const [k, item] of G.items) {
     const [x, y] = k.split(',').map(Number);
     if (x < x0 || x > x1 || y < y0 || y > y1) continue;
+    if (['portal', 'relic', 'npc'].includes(item.type)) continue;
     if (!G.visible.has(k) && item.type !== 'key') continue;
     if (!G.explored.has(k)) continue;
     drawItem(item, cellPx(x) + cs / 2, cellPy(y) + cs / 2, cs, G.visible.has(k));
@@ -634,6 +743,15 @@ function drawMaze() {
       ctx.fillStyle = 'rgba(16,42,52,0.13)'; ctx.fillRect(px - 1, py - 1, cs + 2, cs + 2);
     }
   }
+  // v3 landmarks over the hedges: moon portals, relics, Old Bramble
+  for (const [k, item] of G.items) {
+    if (!['portal', 'relic', 'npc'].includes(item.type)) continue;
+    const [x, y] = k.split(',').map(Number);
+    if (x < x0 || x > x1 || y < y0 || y > y1) continue;
+    if (!G.explored.has(k)) continue;
+    if (item.type === 'npc' && !G.visible.has(k)) continue;
+    drawItem(item, cellPx(x) + cs / 2, cellPy(y) + cs / 2, cs, G.visible.has(k));
+  }
   // lantern glow around Wren
   {
     const p = G.player;
@@ -661,12 +779,16 @@ function drawMaze() {
     text(f.text, cellPx(f.x - 0.5) + cs / 2, cellPy(f.y) - f.t * 34, 15, f.color, 'center', 700, 'Verdana, sans-serif');
   }
   ctx.globalAlpha = 1;
+  drawWeather();
   // Sun Gate beacon arrow at the viewport edge
   drawBeacon(cs);
+  drawDialog();
   // objective ribbon
-  ctx.fillStyle = 'rgba(6,24,17,0.88)'; rr(VIEW.x + 14, VIEW.y + VIEW.h - 44, 528, 32, 9); ctx.fill();
-  ctx.strokeStyle = 'rgba(201,138,75,0.65)'; ctx.lineWidth = 1.4; rr(VIEW.x + 14, VIEW.y + VIEW.h - 44, 528, 32, 9); ctx.stroke();
-  text('◎ Objective: reach the SUN GATE · 🗝 keys open vine gates · map fills as you walk',
+  ctx.fillStyle = 'rgba(6,24,17,0.9)'; rr(VIEW.x + 14, VIEW.y + VIEW.h - 44, 700, 32, 9); ctx.fill();
+  ctx.strokeStyle = 'rgba(201,138,75,0.65)'; ctx.lineWidth = 1.4; rr(VIEW.x + 14, VIEW.y + VIEW.h - 44, 700, 32, 9); ctx.stroke();
+  const qTxt = !G.quest ? '' : G.quest.rewarded ? ' · 🌱 quest done'
+    : ` · 🌱 quest ${questProgress()}/${G.quest.target}${questDone() ? ' — return to Bramble!' : ''}`;
+  text(`◎ Reach the SUN GATE · 🗝 keys open gates${qTxt} · ${weather().icon} ${weather().name}`,
     VIEW.x + 28, VIEW.y + VIEW.h - 27, 12.5, '#ffe9a8', 'left', 600, 'Verdana, sans-serif');
   if (G.flash > 0) { ctx.fillStyle = `rgba(255,90,70,${G.flash * 0.55})`; ctx.fillRect(VIEW.x, VIEW.y, VIEW.w, VIEW.h); }
   ctx.restore();
@@ -731,6 +853,70 @@ function drawItem(item, cx, cy, cs, visible) {
     }
     ctx.fillStyle = 'rgba(212,90,122,0.85)';
     text('!', 0, -cs * 0.34, 13, '#ffb8c8', 'center', 700, 'Verdana, sans-serif');
+  } else if (item.type === 'portal') {
+    const col = item.pair ? '#c99aff' : '#4fe8d8';
+    const glow = ctx.createRadialGradient(0, 0, 1, 0, 0, cs * 0.72);
+    glow.addColorStop(0, item.pair ? 'rgba(201,154,255,0.75)' : 'rgba(79,232,216,0.75)');
+    glow.addColorStop(1, 'rgba(79,232,216,0)');
+    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(0, 0, cs * 0.72, 0, TAU); ctx.fill();
+    for (let ring = 0; ring < 3; ring++) {
+      ctx.strokeStyle = col; ctx.lineWidth = 3.4 - ring * 0.7;
+      ctx.globalAlpha = (visible ? 1 : 0.8) * (1 - ring * 0.22);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, cs * (0.4 - ring * 0.09), cs * (0.46 - ring * 0.09), 0,
+        t * (1.6 + ring * 0.7) + ring, t * (1.6 + ring * 0.7) + ring + Math.PI * 1.55);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = visible ? 1 : 0.85;
+    ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(0, 0, cs * 0.09, 0, TAU); ctx.fill();
+    for (let i = 0; i < 5; i++) {
+      const a = t * 2.6 + i * TAU / 5;
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(Math.cos(a) * cs * 0.34, Math.sin(a) * cs * 0.4, 2.6, 0, TAU); ctx.fill();
+    }
+    text(item.pair ? 'PORTAL B' : 'PORTAL A', 0, -cs * 0.62, 10.5, col, 'center', 700, 'Verdana, sans-serif');
+  } else if (item.type === 'relic') {
+    const relic = RELICS.find(r => r.id === item.relic) || RELICS[0];
+    const glow = ctx.createRadialGradient(0, 0, 1, 0, 0, cs * 0.6);
+    glow.addColorStop(0, 'rgba(255,184,216,0.7)'); glow.addColorStop(1, 'rgba(255,184,216,0)');
+    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(0, 0, cs * 0.6, 0, TAU); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,184,216,0.9)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.ellipse(0, cs * 0.3, cs * 0.3, cs * 0.11, 0, 0, TAU); ctx.stroke();
+    text(relic.icon, 0, -cs * 0.04, cs * 0.58, '#ffffff', 'center', 400, 'Verdana, sans-serif');
+    for (let i = 0; i < 4; i++) {
+      const a = t * 3 + i * Math.PI / 2;
+      ctx.fillStyle = '#ffe9a8';
+      ctx.beginPath(); ctx.arc(Math.cos(a) * cs * 0.36, Math.sin(a) * cs * 0.3, 2.2, 0, TAU); ctx.fill();
+    }
+    if (visible) text('RELIC', 0, -cs * 0.52, 9.5, '#ffb8d8', 'center', 700, 'Verdana, sans-serif');
+  } else if (item.type === 'npc') {
+    // Old Bramble: stooped gardener, white beard, watering can, quest mark
+    ctx.fillStyle = 'rgba(0,0,0,0.32)'; ctx.beginPath(); ctx.ellipse(0, cs * 0.36, cs * 0.26, cs * 0.1, 0, 0, TAU); ctx.fill();
+    ctx.strokeStyle = 'rgba(184,232,168,0.9)'; ctx.lineWidth = 2.2;
+    ctx.beginPath(); ctx.ellipse(0, cs * 0.36, cs * 0.3, cs * 0.12, 0, 0, TAU); ctx.stroke();
+    ctx.fillStyle = '#6a4a8a';
+    ctx.beginPath(); ctx.moveTo(-cs * 0.2, cs * 0.34); ctx.quadraticCurveTo(-cs * 0.24, -cs * 0.08, -cs * 0.06, -cs * 0.2);
+    ctx.lineTo(cs * 0.16, -cs * 0.2); ctx.quadraticCurveTo(cs * 0.24, cs * 0.08, cs * 0.2, cs * 0.34);
+    ctx.quadraticCurveTo(0, cs * 0.26, -cs * 0.2, cs * 0.34); ctx.fill();
+    ctx.fillStyle = '#f2c9a0'; ctx.beginPath(); ctx.arc(cs * 0.03, -cs * 0.3, cs * 0.14, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#f4f0e6'; // beard
+    ctx.beginPath(); ctx.moveTo(-cs * 0.08, -cs * 0.26); ctx.quadraticCurveTo(cs * 0.03, cs * 0.06, cs * 0.14, -cs * 0.26);
+    ctx.quadraticCurveTo(cs * 0.03, -cs * 0.16, -cs * 0.08, -cs * 0.26); ctx.fill();
+    ctx.fillStyle = '#3a2a1a'; ctx.beginPath(); ctx.arc(cs * 0.08, -cs * 0.32, 1.9, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#8a6a3a'; // floppy hat
+    ctx.beginPath(); ctx.ellipse(cs * 0.02, -cs * 0.42, cs * 0.3, cs * 0.09, 0.1, 0, TAU); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(cs * 0.02, -cs * 0.46, cs * 0.15, cs * 0.12, 0, Math.PI, 0); ctx.fill();
+    // watering can
+    ctx.fillStyle = '#4fa8a0'; rr(cs * 0.2, cs * 0.08, cs * 0.2, cs * 0.18, 3); ctx.fill();
+    ctx.strokeStyle = '#4fa8a0'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(cs * 0.4, cs * 0.14); ctx.lineTo(cs * 0.52, cs * 0.04); ctx.stroke();
+    ctx.fillStyle = '#bfe8ff';
+    for (let i = 0; i < 3; i++) { ctx.beginPath(); ctx.arc(cs * 0.54, cs * (0.1 + ((t * 2 + i / 3) % 1) * 0.22), 1.8, 0, TAU); ctx.fill(); }
+    const mark = !G.quest || G.quest.rewarded ? '✓' : questDone() ? '?' : G.quest.accepted ? '…' : '!';
+    ctx.fillStyle = mark === '!' || mark === '?' ? '#ffd76a' : 'rgba(184,232,168,0.95)';
+    ctx.beginPath(); ctx.arc(cs * 0.3, -cs * 0.58 + Math.sin(t * 3.4) * 2, 10, 0, TAU); ctx.fill();
+    text(mark, cs * 0.3, -cs * 0.57 + Math.sin(t * 3.4) * 2, 13, '#2a1e08', 'center', 700, 'Verdana, sans-serif');
+    text('OLD BRAMBLE', 0, -cs * 0.8, 10, 'rgba(216,255,200,0.95)', 'center', 700, 'Verdana, sans-serif');
   } else if (item.type === 'steam') {
     ctx.fillStyle = '#6a7a82'; ctx.beginPath(); ctx.ellipse(0, cs * 0.22, cs * 0.3, cs * 0.13, 0, 0, TAU); ctx.fill();
     ctx.fillStyle = '#46545c'; ctx.beginPath(); ctx.ellipse(0, cs * 0.2, cs * 0.2, cs * 0.08, 0, 0, TAU); ctx.fill();
@@ -746,6 +932,62 @@ function drawItem(item, cx, cy, cs, visible) {
   ctx.restore();
 }
 
+function drawWeather() {
+  const w = weather().id, t = G.tGlobal;
+  ctx.save();
+  if (w === 'petals') {
+    for (let i = 0; i < 70; i++) {
+      const hx = hash2(i, 21, BASE_SEED), hy = hash2(i, 33, BASE_SEED);
+      const x = VIEW.x + ((hx + t * 0.014 * (0.5 + hx)) % 1) * VIEW.w + Math.sin(t * 1.6 + i * 2.1) * 16;
+      const y = VIEW.y + ((hy + t * 0.03 * (0.6 + hy)) % 1) * VIEW.h;
+      ctx.fillStyle = i % 3 ? 'rgba(255,184,216,0.75)' : 'rgba(255,233,168,0.8)';
+      ctx.beginPath(); ctx.ellipse(x, y, 4.6, 2.7, t * 1.8 + i, 0, TAU); ctx.fill();
+    }
+  } else if (w === 'sunbeam') {
+    for (let i = 0; i < 4; i++) {
+      const bx = VIEW.x + 90 + i * 230 + Math.sin(t * 0.5 + i) * 24;
+      const grad = ctx.createLinearGradient(bx, VIEW.y, bx + 210, VIEW.y + VIEW.h);
+      grad.addColorStop(0, 'rgba(255,233,168,0.20)'); grad.addColorStop(1, 'rgba(255,233,168,0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.moveTo(bx, VIEW.y); ctx.lineTo(bx + 86, VIEW.y);
+      ctx.lineTo(bx + 300, VIEW.y + VIEW.h); ctx.lineTo(bx + 180, VIEW.y + VIEW.h);
+      ctx.closePath(); ctx.fill();
+    }
+  } else if (w === 'mist') {
+    for (let i = 0; i < 26; i++) {
+      const hx = hash2(i, 41, BASE_SEED), hy = hash2(i, 53, BASE_SEED);
+      const x = VIEW.x + ((hx + t * 0.008) % 1.15 - 0.07) * VIEW.w;
+      const y = VIEW.y + hy * VIEW.h;
+      const grad = ctx.createRadialGradient(x, y, 4, x, y, 95);
+      grad.addColorStop(0, 'rgba(235,248,250,0.20)'); grad.addColorStop(1, 'rgba(235,248,250,0)');
+      ctx.fillStyle = grad; ctx.beginPath(); ctx.ellipse(x, y, 110, 42, 0, 0, TAU); ctx.fill();
+    }
+  } else { // pollen breeze: streaks + drifting gold motes
+    ctx.strokeStyle = 'rgba(216,255,200,0.4)'; ctx.lineWidth = 2; ctx.lineCap = 'round';
+    for (let i = 0; i < 30; i++) {
+      const hx = hash2(i, 61, BASE_SEED), hy = hash2(i, 71, BASE_SEED);
+      const x = VIEW.x + ((hx + t * 0.09 * (0.7 + hx)) % 1) * VIEW.w;
+      const y = VIEW.y + hy * VIEW.h + Math.sin(t * 2 + i) * 8;
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.quadraticCurveTo(x + 26, y - 7, x + 54, y + 2); ctx.stroke();
+      ctx.fillStyle = 'rgba(255,215,106,0.8)';
+      ctx.beginPath(); ctx.arc(x + 58, y + 2, 2.4, 0, TAU); ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+function drawDialog() {
+  if (!G.dialog) return;
+  const x = VIEW.x + 14, y = VIEW.y + VIEW.h - 140, w = 600, h = 86;
+  ctx.fillStyle = 'rgba(10,36,24,0.95)'; rr(x, y, w, h, 12); ctx.fill();
+  ctx.strokeStyle = '#7fd08a'; ctx.lineWidth = 2; rr(x, y, w, h, 12); ctx.stroke();
+  // Bramble portrait
+  ctx.fillStyle = '#1d5c44'; ctx.beginPath(); ctx.arc(x + 44, y + h / 2, 32, 0, TAU); ctx.fill();
+  ctx.strokeStyle = '#c98a4b'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x + 44, y + h / 2, 32, 0, TAU); ctx.stroke();
+  text('🧙', x + 44, y + h / 2 + 2, 38, '#ffffff', 'center', 400, 'Verdana, sans-serif');
+  text(G.dialog.title, x + 92, y + 20, 13.5, '#b8e8a8', 'left', 700, 'Verdana, sans-serif');
+  text(G.dialog.body, x + 92, y + 44, 13.5, '#eafff2', 'left', 600, 'Verdana, sans-serif');
+  text(G.dialog.sub, x + 92, y + 66, 12, '#ffe9a8', 'left', 500, 'Verdana, sans-serif');
+}
 function drawGate(x, y, open, cs) {
   const px = cellPx(x), py = cellPy(y), cx = px + cs / 2, cy = py + cs / 2;
   ctx.save();
@@ -964,6 +1206,16 @@ function drawMinimap(x, y, w, h) {
     const [ix, iy] = k.split(',').map(Number);
     if (item.type === 'key') { ctx.fillStyle = '#ffd76a'; ctx.beginPath(); ctx.arc(mx + (ix + 0.5) * cw, my + (iy + 0.5) * ch, 3.4, 0, TAU); ctx.fill(); }
     if (item.type === 'orchid') { ctx.fillStyle = '#e6b8ff'; ctx.beginPath(); ctx.arc(mx + (ix + 0.5) * cw, my + (iy + 0.5) * ch, 3, 0, TAU); ctx.fill(); }
+    if (item.type === 'portal') {
+      ctx.strokeStyle = item.pair ? '#c99aff' : '#4fe8d8'; ctx.lineWidth = 2.2;
+      ctx.beginPath(); ctx.arc(mx + (ix + 0.5) * cw, my + (iy + 0.5) * ch, 5, 0, TAU); ctx.stroke();
+      ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(mx + (ix + 0.5) * cw, my + (iy + 0.5) * ch, 1.8, 0, TAU); ctx.fill();
+    }
+    if (item.type === 'relic') { ctx.fillStyle = '#ffb8d8'; ctx.beginPath(); ctx.arc(mx + (ix + 0.5) * cw, my + (iy + 0.5) * ch, 3.4, 0, TAU); ctx.fill(); }
+    if (item.type === 'npc') {
+      ctx.fillStyle = '#7fd08a'; ctx.beginPath(); ctx.arc(mx + (ix + 0.5) * cw, my + (iy + 0.5) * ch, 5, 0, TAU); ctx.fill();
+      text('!', mx + (ix + 0.5) * cw, my + (iy + 0.5) * ch + 0.5, 9, '#0c2a1e', 'center', 700, 'Verdana, sans-serif');
+    }
   }
   for (const [k, gate] of G.gates) {
     if (!G.explored.has(k)) continue;
@@ -1002,19 +1254,19 @@ function statBox(x, y, w, label, value, color) {
   text(label, x + w / 2, y + 12, 10, '#9fd8bc', 'center', 700, 'Verdana, sans-serif');
   text(value, x + w / 2, y + 31, value.length > 13 ? 14 : 17, color || '#eafff2', 'center', 700, 'Verdana, sans-serif');
 }
-function button(x, y, w, h, label, act, hot) {
+function button(x, y, w, h, label, act, hot, fontSize) {
   ctx.fillStyle = hot ? 'rgba(244,197,66,0.9)' : 'rgba(16,54,38,0.95)';
   rr(x, y, w, h, 8); ctx.fill();
   ctx.strokeStyle = hot ? '#ffe9a8' : 'rgba(201,138,75,0.7)'; ctx.lineWidth = 1.5; rr(x, y, w, h, 8); ctx.stroke();
-  text(label, x + w / 2, y + h / 2 + 0.5, 13, hot ? '#2a1e08' : '#eafff2', 'center', 700, 'Verdana, sans-serif');
+  text(label, x + w / 2, y + h / 2 + 0.5, fontSize || 13, hot ? '#2a1e08' : '#eafff2', 'center', 700, 'Verdana, sans-serif');
   G.buttons.push({ x, y, w, h, act });
 }
 
 function drawPanel() {
   const x = PANEL.x, y = PANEL.y, w = PANEL.w;
-  drawMinimap(x, y, w, 252);
+  drawMinimap(x, y, w, 230);
   const def = levelDef();
-  let cy = y + 262;
+  let cy = y + 238;
   const bw = (w - 16) / 3;
   statBox(x, cy, bw, '⏱ TIME / PAR', fmtTime(G.timer) + ' / ' + fmtTime(def.par), G.timer > def.par ? '#ffb08a' : '#ffe9a8');
   statBox(x + bw + 8, cy, bw, '👣 STEPS', String(G.moves), '#eafff2');
@@ -1041,23 +1293,34 @@ function drawPanel() {
   text(`💡 hints ${G.hintsLeft}`, x + w - 14, cy + 14, 13, '#ffe9a8', 'right', 700, 'Verdana, sans-serif');
   text(`orchids ${G.orchids} · gates ${G.gatesOpened}/${def.keys}`, x + w - 14, cy + 34, 11, '#cfe8da', 'right', 600, 'Verdana, sans-serif');
   cy += 52;
+  // quest + weather + album strip (v3 systems, always on screen)
+  ctx.fillStyle = 'rgba(10,36,26,0.92)'; rr(x, cy, w, 42, 8); ctx.fill();
+  ctx.strokeStyle = 'rgba(127,208,138,0.55)'; rr(x, cy, w, 42, 8); ctx.stroke();
+  const qLine = !G.quest ? '🌱 no quest'
+    : G.quest.rewarded ? '🌱 Quest complete — Bramble approves ✓'
+    : `🌱 Quest: ${G.quest.label} — ${questProgress()}/${G.quest.target}${questDone() ? ' · return to Bramble!' : G.quest.accepted ? '' : ' · find Old Bramble !'}`;
+  text(qLine, x + 12, cy + 13, 12, '#b8e8a8', 'left', 700, 'Verdana, sans-serif');
+  text(`${weather().icon} ${weather().name} — ${weather().blurb}`, x + 12, cy + 31, 11, '#bfe8ff', 'left', 600, 'Verdana, sans-serif');
+  text(`📖 ${Object.keys(save.album).length}/${RELICS.length}`, x + w - 12, cy + 31, 12, '#ffb8d8', 'right', 700, 'Verdana, sans-serif');
+  cy += 50;
   // keeper's log
-  ctx.fillStyle = 'rgba(6,24,17,0.88)'; rr(x, cy, w, 92, 8); ctx.fill();
-  ctx.strokeStyle = 'rgba(201,138,75,0.4)'; rr(x, cy, w, 92, 8); ctx.stroke();
+  ctx.fillStyle = 'rgba(6,24,17,0.88)'; rr(x, cy, w, 84, 8); ctx.fill();
+  ctx.strokeStyle = 'rgba(201,138,75,0.4)'; rr(x, cy, w, 84, 8); ctx.stroke();
   text('KEEPER’S LOG', x + 12, cy + 13, 10.5, '#c98a4b', 'left', 700, 'Verdana, sans-serif');
   G.log.slice(0, 4).forEach((entry, i) => {
     ctx.globalAlpha = 1 - i * 0.18;
     wrapText(entry.msg, x + 12, cy + 30 + i * 16.5, w - 24, 12, entry.color);
   });
   ctx.globalAlpha = 1;
-  cy += 100;
-  const bw2 = (w - 24) / 4;
-  button(x, cy, bw2, 34, '💡 Hint (H)', 'hint');
-  button(x + bw2 + 8, cy, bw2, 34, '🗺 Map (Tab)', 'map');
-  button(x + (bw2 + 8) * 2, cy, bw2, 34, G.phase === 'pause' ? '▶ Resume' : '⏸ Pause', 'pause');
-  button(x + (bw2 + 8) * 3, cy, bw2, 34, '☰ Wings', 'menu');
+  cy += 92;
+  const bw2 = (w - 32) / 5;
+  button(x, cy, bw2, 34, '💡 Hint', 'hint', false, 12);
+  button(x + bw2 + 8, cy, bw2, 34, '🗺 Map', 'map', false, 12);
+  button(x + (bw2 + 8) * 2, cy, bw2, 34, '📖 Album', 'album', G.phase === 'album', 12);
+  button(x + (bw2 + 8) * 3, cy, bw2, 34, G.phase === 'pause' ? '▶ Resume' : '⏸ Pause', 'pause', false, 12);
+  button(x + (bw2 + 8) * 4, cy, bw2, 34, '☰ Wings', 'menu', false, 12);
   cy += 42;
-  text('WASD/arrows walk · Shift sprint · click mapped tile to pathfind', x + w / 2, cy + 6, 11, '#9fd8bc', 'center', 500, 'Verdana, sans-serif');
+  text('WASD walk · Shift sprint · click tile to pathfind · C album', x + w / 2, cy + 6, 11, '#9fd8bc', 'center', 500, 'Verdana, sans-serif');
   text('R restart · P pause · M ' + (G.muted ? 'unmute' : 'mute') + ' · reach the marked Sun Gate', x + w / 2, cy + 22, 11, '#9fd8bc', 'center', 500, 'Verdana, sans-serif');
 }
 function wrapText(str, x, y, maxW, size, color) {
@@ -1076,7 +1339,7 @@ function panelBox(x, y, w, h) {
 }
 function drawMenu() {
   // menu floats over the live maze + map + HUD (all still visible)
-  const x = 52, y = 92, w = 560, h = 572;
+  const x = 52, y = 84, w = 560, h = 596;
   panelBox(x, y, w, h);
   text('VERDIGRIS VAULTS', x + w / 2, y + 44, 40, '#ffe9a8', 'center', 700);
   text('the clockwork conservatory maze', x + w / 2, y + 74, 16, '#9fd8bc', 'center', 500);
@@ -1093,23 +1356,33 @@ function drawMenu() {
   text('WINGS OF THE CONSERVATORY', x + 36, y + 262, 12, '#c98a4b', 'left', 700, 'Verdana, sans-serif');
   LEVELS.forEach((lv, i) => {
     const col = i % 2, row = Math.floor(i / 2);
-    const bx = x + 36 + col * 252, by = y + 276 + row * 52;
+    const bx = x + 36 + col * 252, by = y + 272 + row * 48;
     const locked = i >= save.unlocked;
     const best = save.best[i];
     ctx.fillStyle = G.level === i ? 'rgba(244,197,66,0.92)' : locked ? 'rgba(20,40,30,0.9)' : 'rgba(16,54,38,0.95)';
-    rr(bx, by, 242, 44, 9); ctx.fill();
-    ctx.strokeStyle = 'rgba(201,138,75,0.7)'; rr(bx, by, 242, 44, 9); ctx.stroke();
+    rr(bx, by, 242, 42, 9); ctx.fill();
+    ctx.strokeStyle = 'rgba(201,138,75,0.7)'; rr(bx, by, 242, 42, 9); ctx.stroke();
     const fg = G.level === i ? '#2a1e08' : locked ? '#6a8a7a' : '#eafff2';
     text((locked ? '🔒 ' : '') + lv.name, bx + 12, by + 15, 13.5, fg, 'left', 700, 'Verdana, sans-serif');
     text(locked ? 'clear the wing before' : `${lv.w}×${lv.h} · par ${fmtTime(lv.par)}${best ? ' · best ' + fmtTime(best.time) + ' ' + '★'.repeat(best.stars) : ''}`,
       bx + 12, by + 33, 11, G.level === i ? '#5c4416' : '#9fd8bc', 'left', 500, 'Verdana, sans-serif');
-    if (!locked) G.buttons.push({ x: bx, y: by, w: 242, h: 44, act: 'level:' + i });
+    if (!locked) G.buttons.push({ x: bx, y: by, w: 242, h: 42, act: 'level:' + i });
   });
-  text('🛠 ' + UPGRADES.map(u => `${u.icon}${'●'.repeat(upgradeLevel(save, u.id))}${'○'.repeat(u.max - upgradeLevel(save, u.id))}`).join('  ') + `   ✿ bank ${save.seeds} sun-seeds`, x + w / 2, y + h - 82, 12.5, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
-  button(x + 36, y + h - 64, 288, 46, '▶  ENTER THE VAULTS', 'start', true);
-  button(x + 336, y + h - 64, 188, 46, '☀  DAILY SEED', 'daily');
-  const achCount = Object.keys(save.ach).length;
-  text(`🏆 ${achCount}/${ACHIEVEMENTS.length} · campaign ★ ${save.campaign.toLocaleString('en-US')}`, x + w / 2, y + h - 8, 11.5, '#9fd8bc', 'center', 600, 'Verdana, sans-serif');
+  // herbarium album strip: twelve relics, collected bright, missing dim
+  const achCount2 = Object.keys(save.ach).length;
+  text(`📖 HERBARIUM — ${Object.keys(save.album).length}/${RELICS.length} relics inked (C) · 🏆 ${achCount2}/${ACHIEVEMENTS.length} · campaign ★ ${save.campaign.toLocaleString('en-US')}`, x + 36, y + h - 122, 12, '#ffb8d8', 'left', 700, 'Verdana, sans-serif');
+  RELICS.forEach((r, i) => {
+    const ax = x + 52 + i * 40, ay = y + h - 94;
+    ctx.globalAlpha = save.album[r.id] ? 1 : 0.28;
+    ctx.fillStyle = save.album[r.id] ? 'rgba(255,184,216,0.18)' : 'rgba(255,255,255,0.05)';
+    ctx.beginPath(); ctx.arc(ax, ay, 17, 0, TAU); ctx.fill();
+    text(save.album[r.id] ? r.icon : '❔', ax, ay + 1, 19, '#ffffff', 'center', 400, 'Verdana, sans-serif');
+    ctx.globalAlpha = 1;
+  });
+  G.buttons.push({ x: x + 30, y: y + h - 130, w: w - 60, h: 52, act: 'album' });
+  text('🛠 ' + UPGRADES.map(u => `${u.icon}${'●'.repeat(upgradeLevel(save, u.id))}${'○'.repeat(u.max - upgradeLevel(save, u.id))}`).join('  ') + `   ✿ bank ${save.seeds} sun-seeds`, x + w / 2, y + h - 66, 12.5, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
+  button(x + 36, y + h - 54, 288, 44, '▶  ENTER THE VAULTS', 'start', true);
+  button(x + 336, y + h - 54, 188, 44, '☀  DAILY SEED', 'daily');
 }
 function drawWin() {
   const info = G.winInfo; if (!info) return;
@@ -1131,15 +1404,17 @@ function drawWin() {
     ['✿ pollen', G.pollen + ' / ' + G.pollenTotal + ' · orchids ' + G.orchids, 'hearts bonus +' + info.heartBonus],
     ['🗺 mapped', info.explored + '% of the wing', G.hurt === 0 ? 'unhurt — pristine' : G.hurt + ' hurts taken'],
     ['🗝 gates', G.gatesOpened + ' opened · ' + G.keysFound + ' keys found', diff().name + ' · score ×' + diff().scoreMul],
+    ['📖 relics', G.relicsFound + ' found · album ' + Object.keys(save.album).length + '/' + RELICS.length,
+      G.quest && G.quest.rewarded ? '🌱 Bramble quest ✓' : '🌱 quest ' + questProgress() + '/' + (G.quest ? G.quest.target : 0)],
   ];
   rows.forEach((r, i) => {
-    const ry = y + 224 + i * 32;
+    const ry = y + 218 + i * 29;
     if (i % 2 === 0) { ctx.fillStyle = 'rgba(255,233,168,0.07)'; rr(x + 40, ry - 15, w - 80, 30, 7); ctx.fill(); }
     text(r[0], x + 58, ry, 14.5, '#9fd8bc', 'left', 700, 'Verdana, sans-serif');
     text(r[1], x + 210, ry, 14.5, '#eafff2', 'left', 600, 'Verdana, sans-serif');
     text(r[2], x + w - 58, ry, 13, '#ffd76a', 'right', 600, 'Verdana, sans-serif');
   });
-  text('SCORE  ' + info.score.toLocaleString('en-US') + `   ·   ✿ +${info.seedsBanked} sun-seeds banked (bank ${save.seeds})`, x + w / 2, y + 398, 20, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
+  text('SCORE  ' + info.score.toLocaleString('en-US') + `   ·   ✿ +${info.seedsBanked} sun-seeds banked (bank ${save.seeds})`, x + w / 2, y + 402, 20, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
   // the keeper's upgrade bench: spend banked sun-seeds between wings
   text('🛠  UPGRADE BENCH — spend sun-seeds, keep them forever', x + w / 2, y + 428, 13.5, '#c98a4b', 'center', 700, 'Verdana, sans-serif');
   UPGRADES.forEach((u, i) => {
@@ -1157,6 +1432,29 @@ function drawWin() {
   const last = G.level >= LEVELS.length - 1;
   button(x + 60, y + h - 62, 240, 44, last ? '☰  ALL WINGS' : '▶  NEXT WING', last ? 'menu' : 'next', true);
   button(x + w - 300, y + h - 62, 240, 44, '↻  REPLAY WING', 'restart');
+}
+function drawAlbum() {
+  ctx.fillStyle = 'rgba(4,16,11,0.68)'; ctx.fillRect(0, 54, W, H - 54);
+  const x = 210, y = 92, w = 700, h = 536;
+  panelBox(x, y, w, h);
+  const got = Object.keys(save.album).length;
+  text('📖 THE KEEPER’S HERBARIUM', x + w / 2, y + 42, 30, '#ffb8d8', 'center', 700);
+  text(`twelve relics hide three to a wing · ${got}/${RELICS.length} inked · each worth ★250`, x + w / 2, y + 72, 13.5, '#cfe8da', 'center', 500, 'Verdana, sans-serif');
+  RELICS.forEach((r, i) => {
+    const col = i % 4, row = Math.floor(i / 4);
+    const bx = x + 36 + col * 162, by = y + 96 + row * 128, bw = 150, bh = 116;
+    const has = !!save.album[r.id];
+    ctx.fillStyle = has ? 'rgba(255,184,216,0.14)' : 'rgba(16,40,30,0.9)';
+    rr(bx, by, bw, bh, 11); ctx.fill();
+    ctx.strokeStyle = has ? '#ffb8d8' : 'rgba(201,138,75,0.4)'; ctx.lineWidth = has ? 2 : 1.2;
+    rr(bx, by, bw, bh, 11); ctx.stroke();
+    ctx.globalAlpha = has ? 1 : 0.3;
+    text(has ? r.icon : '❔', bx + bw / 2, by + 40, 42, '#ffffff', 'center', 400, 'Verdana, sans-serif');
+    ctx.globalAlpha = 1;
+    text(has ? r.name : '· · · unknown · · ·', bx + bw / 2, by + 76, 13, has ? '#ffe9f4' : '#6a8a7a', 'center', 700, 'Verdana, sans-serif');
+    text(has ? r.note : 'still hiding in the hedges', bx + bw / 2, by + 96, 10.5, '#9fd8bc', 'center', 500, 'Verdana, sans-serif');
+  });
+  button(x + w / 2 - 130, y + h - 54, 260, 42, '📖  CLOSE ALBUM (C)', 'album', true);
 }
 function drawDead() {
   const x = 170, y = 190, w = 540, h = 300;
@@ -1189,10 +1487,10 @@ function drawToasts() {
 }
 function drawPause() {
   ctx.fillStyle = 'rgba(4,16,11,0.55)'; ctx.fillRect(VIEW.x, VIEW.y, VIEW.w, VIEW.h);
-  const x = VIEW.x + VIEW.w / 2 - 240, y = 196;
-  panelBox(x, y, 480, 330);
-  text('⏸ PAUSED — KEEPER’S HANDBOOK', x + 240, y + 38, 23, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
-  text(`⏱ ${fmtTime(G.timer)} · 👣 ${G.moves} steps · ★ ${Math.round(G.score)} · 🗺 ${exploredPct()}% mapped`, x + 240, y + 68, 14, '#cfe8da', 'center', 600, 'Verdana, sans-serif');
+  const x = VIEW.x + VIEW.w / 2 - 270, y = 168;
+  panelBox(x, y, 540, 396);
+  text('⏸ PAUSED — KEEPER’S HANDBOOK', x + 270, y + 38, 23, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
+  text(`⏱ ${fmtTime(G.timer)} · 👣 ${G.moves} steps · ★ ${Math.round(G.score)} · 🗺 ${exploredPct()}% mapped`, x + 270, y + 68, 14, '#cfe8da', 'center', 600, 'Verdana, sans-serif');
   const help = [
     'WASD / arrows — walk the hedges · Shift — sprint',
     'Mouse — click a charted tile and Wren pathfinds there',
@@ -1201,10 +1499,14 @@ function drawPause() {
     '💡 H — golden hint trail · Tab — full cartographer’s map',
     '🐝 wasps chase by scent; the ⚜ Guardian hunts from wing V',
     '☀ Daily Seed — one shared wing a day, same for every keeper',
+    '🌀 moon portals join distant corridors — step in, step out',
+    '🌱 Old Bramble gives a quest each wing; return for the reward',
+    '📖 twelve relics hide three to a wing — C opens the herbarium',
+    '🌸 weather turns every 30s and bends sight, combo, stamina',
     'R restart · P pause · M mute · reach the marked SUN GATE',
   ];
-  help.forEach((line, i) => text(line, x + 240, y + 100 + i * 24, 13.5, i % 2 ? '#cfe8da' : '#eafff2', 'center', 500, 'Verdana, sans-serif'));
-  button(x + 110, y + 262, 260, 44, '▶  RESUME (P)', 'pause', true);
+  help.forEach((line, i) => text(line, x + 270, y + 98 + i * 23, 13.5, i % 2 ? '#cfe8da' : '#eafff2', 'center', 500, 'Verdana, sans-serif'));
+  button(x + 140, y + 330, 260, 44, '▶  RESUME (P)', 'pause', true);
 }
 
 function draw() {
@@ -1221,6 +1523,7 @@ function draw() {
   else if (G.phase === 'dead') drawDead();
   else if (G.phase === 'pause') drawPause();
   else if (G.phase === 'map') drawMapOverlay();
+  else if (G.phase === 'album') drawAlbum();
   drawToasts();
 }
 
@@ -1230,6 +1533,11 @@ function doAction(act) {
   if (act === 'hint') useHint();
   else if (act === 'map') { if (G.phase === 'play') { G.prevPhase = 'play'; G.phase = 'map'; } else if (G.phase === 'map') G.phase = 'play'; }
   else if (act === 'pause') { if (G.phase === 'play') G.phase = 'pause'; else if (G.phase === 'pause') G.phase = 'play'; }
+  else if (act === 'album') {
+    if (G.phase === 'album') G.phase = G.prevPhase || 'play';
+    else { G.prevPhase = G.phase; G.phase = 'album'; }
+    sfx('click');
+  }
   else if (act === 'menu') { G.phase = 'menu'; }
   else if (act === 'start') { G.daily = false; startLevel(G.level, BASE_SEED + G.level * 7919 + Math.floor(Math.random() * 100000)); G.phase = 'play'; sfx('hint'); }
   else if (act === 'daily') {
@@ -1258,9 +1566,10 @@ addEventListener('keydown', (e) => {
   audio();
   if (k === 'm') { G.muted = !G.muted; log(G.muted ? 'Sound muted.' : 'Sound on.', '#9fd8bc'); }
   else if (k === 'h') useHint();
+  else if (k === 'c') doAction('album');
   else if (k === 'tab') doAction('map');
   else if (k === 'p' || k === 'escape') {
-    if (G.phase === 'map') G.phase = 'play';
+    if (G.phase === 'map' || G.phase === 'album') G.phase = G.phase === 'album' ? (G.prevPhase || 'play') : 'play';
     else doAction('pause');
   }
   else if (k === 'r' && (G.phase === 'play' || G.phase === 'dead' || G.phase === 'win' || G.phase === 'pause')) doAction('restart');
@@ -1312,6 +1621,7 @@ function walkSolution(frac, collect) {
           if (item.type === 'pollen') { G.items.delete(k); G.pollen++; G.score += 40; }
           else if (item.type === 'key') { G.items.delete(k); G.keysHeld++; G.keysFound++; G.score += 100; }
           else if (item.type === 'orchid') { G.items.delete(k); G.orchids++; G.score += 300; }
+          else if (item.type === 'relic') { G.items.delete(k); G.relicsFound++; save.album[item.relic] = true; G.score += 250; }
         }
       }
     }
@@ -1329,7 +1639,9 @@ function stageSave() {
   save.best = { 0: { time: 58, score: 2100, stars: 3 }, 1: { time: 81, score: 2600, stars: 3 },
     2: { time: 104, score: 3200, stars: 2 }, 3: { time: 128, score: 3900, stars: 3 },
     4: { time: 149, score: 4400, stars: 2 } };
-  save.ach = { 'first-gate': true, orchid: true, 'pollen-chain': true, cartographer: true, swift: true };
+  save.ach = { 'first-gate': true, orchid: true, 'pollen-chain': true, cartographer: true, swift: true, portal: true, quest: true, relic: true };
+  save.album = {};
+  RELICS.slice(0, 8).forEach(r => { save.album[r.id] = true; });
   save.campaign = 18450;
 }
 function lightHintTrail() {
@@ -1345,6 +1657,22 @@ function placeHunter(e, dx, dy) {
   e.alert = 1;
   G.explored.add(key2(e.x, e.y)); G.visible.add(key2(e.x, e.y));
 }
+function placeItemNear(type, dx, dy, pred) {
+  const entry = [...G.items.entries()].find(([, i]) => i.type === type && (!pred || pred(i)));
+  if (!entry) return null;
+  const [oldK, item] = entry;
+  const nx = clamp(G.player.x + dx, 0, G.maze.w - 1), ny = clamp(G.player.y + dy, 0, G.maze.h - 1);
+  const nk = key2(nx, ny);
+  if (nk === key2(G.player.x, G.player.y) || G.gates.has(nk)) return null;
+  G.items.delete(oldK);
+  G.items.set(nk, item);
+  if (item.type === 'portal' && item.twin) {
+    const twin = G.items.get(item.twin);
+    if (twin) twin.twin = nk;
+  }
+  G.explored.add(nk); G.visible.add(nk);
+  return item;
+}
 function stageShot(name) {
   stageSave();
   if (name === 'cover') {
@@ -1355,8 +1683,21 @@ function stageShot(name) {
     lightHintTrail();
     G.timer = 68; G.moves = 87; G.score += 1240; G.combo = 5; G.comboT = 3;
     G.hearts = G.maxHearts; G.keysHeld = Math.max(G.keysHeld, 1); G.oil = 18;
-    placeHunter(G.enemies[0], 2, -2);
-    log('Sun-seed chain ×5 — the vaults hum.', '#ffd76a');
+    placeHunter(G.enemies[0], 3, -3);
+    // v3 systems in frame: moon portal, Old Bramble mid-quest, a relic,
+    // petal-rain weather, dialogue banner, quest tracker in the rail.
+    G.weatherIdx = 0; // petal rain
+    placeItemNear('portal', 2, -2);
+    placeItemNear('npc', -2, -1);
+    placeItemNear('relic', 3, 1);
+    G.quest.accepted = true;
+    if (G.quest.kind === 'seeds') G.pollen = Math.max(G.pollen, Math.ceil(G.quest.target * 0.7));
+    if (G.quest.kind === 'orchids') G.orchids = Math.max(G.orchids, G.quest.target - 1);
+    G.dialog = { title: '🌱 OLD BRAMBLE, GARDENER', t: 99,
+      body: `“Wren! ${G.quest.label} for me, then come back —`,
+      sub: `reward: ★${QUEST_REWARD.score} · ♥ +1 · ✿ +${QUEST_REWARD.bankedSeeds} banked seeds. Portals? Step in, mind the dizzy.”` };
+    log('🌱 Quest: ' + G.quest.label + ` — ${questProgress()}/${G.quest.target}.`, '#b8e8a8');
+    log('🌸 Petal Rain: combo chains linger twice as long.', '#bfe8ff');
     log('Golden hint trail lit — Sun Gate that way.', '#ffe9a8');
     burst(G.player.x, G.player.y, '#ffd76a', 16);
     floater(G.player.x, G.player.y, 'chain ×5', '#ffe9a8');
@@ -1369,6 +1710,11 @@ function stageShot(name) {
     G.hearts = G.maxHearts - 1; G.hurt = 1; G.keysHeld = Math.max(G.keysHeld, 1);
     placeHunter(G.enemies.find(e => e.kind === 'guardian'), 2, 2);
     placeHunter(G.enemies.find(e => e.kind === 'wasp'), -2, 3);
+    G.weatherIdx = 2; // glass mist over the violet wing
+    placeItemNear('portal', -3, 2);
+    placeItemNear('relic', 4, 2);
+    G.quest.accepted = true;
+    log('☁️ Glass Mist: sight thins — trust the cartographer’s map.', '#bfe8ff');
     log('⚜ The Brass Guardian has your scent — run!', '#ff9a8a');
     log('Sun-seed chain ×8! The conservatory applauds in leaves.', '#ffd76a');
     toast('Achievement — Pollen Chain ×8', 'chain eight sun-seeds');
@@ -1381,6 +1727,7 @@ function stageShot(name) {
     G.player.x = ex; G.player.y = ey; G.player.px = ex; G.player.py = ey;
     G.player.tx = ex; G.player.ty = ey; G.player.moveT = 1;
     G.timer = 198; G.moves = 264; G.score += 5210; G.hearts = G.maxHearts; G.hurt = 0;
+    G.quest.accepted = true; G.quest.rewarded = true; G.relicsFound = Math.max(G.relicsFound, 2);
     const { dist } = bfs(G.maze, ex, ey, null);
     for (const [k, d] of dist) if (d <= 18) G.explored.add(k);
     updateVisibility(); snapCamera();
@@ -1392,6 +1739,9 @@ function stageShot(name) {
     G.diff = 1; G.level = 4; startLevel(4, BASE_SEED + 4 * 7919);
     walkSolution(0.42, true);
     G.timer = 96; G.moves = 131; G.score = 2480; G.keysHeld = 1;
+    G.weatherIdx = 1; // sunbeam
+    G.quest.accepted = true;
+    placeItemNear('portal', 3, -2);
     G.phase = 'menu';
   }
   G.started = true;
@@ -1417,6 +1767,6 @@ function frame(now) {
 }
 requestAnimationFrame(frame);
 
-window.__verdigris = { G, save, startLevel, doAction, useHint, clickPath, exploredPct, LEVELS, DIFFS, UPGRADES };
+window.__verdigris = { G, save, startLevel, doAction, useHint, clickPath, exploredPct, LEVELS, DIFFS, UPGRADES, RELICS, WEATHERS, questProgress, questDone, talkToNpc, weather };
 document.getElementById('status').textContent =
-  'Verdigris Vaults loaded. WASD or arrows to walk, Shift to sprint, click a mapped tile to pathfind, H for a hint trail, Tab for the full map. Reach the marked Sun Gate.';
+  'Verdigris Vaults loaded. WASD or arrows to walk, Shift to sprint, click a mapped tile to pathfind, H for a hint trail, Tab for the full map, C for the herbarium album. Step through moon portals, take Old Bramble’s quest, and reach the marked Sun Gate.';
