@@ -20,12 +20,15 @@ A complete, original maze game for the desktop browser. No install, no network �
 - **🌱 Old Bramble's quests** — the gardener waits mid-wing (look for the **!**) with a quest that rotates by wing: gather sun-seeds, chart 70% of the wing, or find moon orchids. Talk, do it, come back for ★400, a restored heart and banked seeds. The quest tracker and objective ribbon always show progress.
 - **📖 Relic herbarium** — twelve named relics (Glass Rose, Copper Acorn, Moon Pearl, Crown Orchid…) hide three to a wing, worth ★250 each. **C** opens the persistent album: collected relics inked in colour, the rest still silhouettes. The campaign menu shows the album strip.
 - **🌸 Glasshouse weather** — turns every 30 seconds and bends real rules: Petal Rain holds combo chains twice as long, Sunbeam widens lantern sight, Glass Mist thins it, Pollen Breeze refills sprint stamina fast. Shown in the rail, the objective ribbon and across the maze itself.
+- **⚙ Pippa the Pruner-Bot** — a clockwork rival gardener races you through every wing along the true path, snipping as she runs. She pauses to prune through vine gates, waits at closed sunbeam gates, and her pace rubber-bands against your progress so the race stays honest to the last corridor. The race bar (you % vs Pippa %), her magenta tracker on the cartographer's map and the objective ribbon keep her in view; beat her to the Sun Gate for a ★600 race bonus, lose and the margin is ledgered on the rating screen.
+- **☀ Sunbeam gates & brass sun-switches** — timed walls of light bar the true path (one in early wings, three in the last), cycling open and shut every ten seconds with countdown pips and a warning flash. Step on a gate's brass sun-switch to hold it open for twelve seconds (+75); the cycle always reopens, so a wing can delay you but never lock you out. Click-paths chart up to a closed beam and wait at the light.
+- **🗺 The Conservatory Atlas (G)** — all eight wings as glass domes on a winding keeper's path: biome, stars, best time/score, par and lock state at a glance, with difficulty, daily seed, herbarium and achievement counts. Click a dome to choose that wing.
 
 ## The keeper's ledger
 
 - **Three difficulties** — Seedling / Gardener / Master Pruner — change sight radius, wasp speed, hearts, hints and score multiplier (×1 / ×1.5 / ×2.2).
 - **Score** blends sun-seed chains, orchids, keys, gates, exploration, hearts kept and time under par, ending each wing with an **S/A/B/C keeper's rating**, stars, a full stats ledger (time vs par, steps, seeds, mapped %, gates, bonuses itemised) and the **upgrade bench**.
-- **Campaign wing-select** with locked wings, saved progress, best times/scores/stars, bench levels, seed bank and a campaign total (localStorage). **Fourteen achievements** — Cartographer (map 90%), Pollen Chain ×8, Moon Walker, Bramble's Friend, Relic Hunter, Herbarium Complete… — with toast popups.
+- **Campaign wing-select** with locked wings, saved progress, best times/scores/stars, bench levels, seed bank and a campaign total (localStorage). **Seventeen achievements** — Cartographer (map 90%), Pollen Chain ×8, Moon Walker, Bramble's Friend, Relic Hunter, Herbarium Complete, Out-Pruned Pippa, Sunbeam Tamer, Atlas Keeper… — with toast popups.
 - A live **keeper's log** narrates keys, gates, stings and chains; the rail shows map %, time/par, steps, score, keys, sun-seeds + bank, hearts, oil, stamina, combo, hints, orchids and gates at a glance.
 - **Synthesized sound** — sun-seed chimes that rise with your chain, key/gate/hurt/orchid/hint/bench cues, the Guardian's low buzz and a win fanfare, all WebAudio, no audio files. Falling petals, god rays through the glasshouse roof, hedge blossoms, particles and floating score text throughout. **Zero network requests.**
 
@@ -37,10 +40,11 @@ A complete, original maze game for the desktop browser. No install, no network �
 - `game/src/biomes.js` — the five wing palettes
 - `game/src/upgrades.js` — the sun-seed upgrade bench
 - `game/src/systems.js` — v3 systems: the twelve-relic herbarium, Old Bramble's quests, glasshouse weather
+- `game/src/race.js` — v4 systems: Pippa the rival gardener (rubber-banded race), sunbeam-gate timing, Conservatory Atlas layout
 - `game/src/audio.js` — synthesized WebAudio cues
 - `game/src/util.js` — seeded RNG and small helpers
 - `main.ts` — Node 22 entry: copies `game/` + `screenshots/` to `/output` and writes `dossier.json` via `vendor/makefun-game.ts` (copied from the kit unchanged)
 - `serve.ts` — tiny static server for local play
-- `screenshots/` — four real renders: mid-run in the Copper Palm Court with moon portal, Old Bramble's quest dialogue and petal rain; the Brass Guardian hunting through glass mist in the Night Violet Spiral; the Sun Gate rating ledger (relics + quest) and upgrade bench; and the campaign wing-select with herbarium album strip and daily seed
+- `screenshots/` — four real renders: mid-run in the Copper Palm Court racing Pippa past a closed sunbeam gate, its brass switch, a moon portal and Old Bramble's quest dialogue in petal rain; the Brass Guardian and Pippa hunting through glass mist in the Night Violet Spiral; the Sun Gate rating ledger (race won, relics, quest) and upgrade bench; and the Conservatory Atlas — eight wing domes with stars, records, difficulty and daily seed
 
 Built by an AI agent for make.fun's "Make the best maze game" bounty ($100, 50 paid places). MIT licensed.
