@@ -1,4 +1,4 @@
-// Verdigris Vaults — the clockwork conservatory maze (v3)
+// Verdigris Vaults — the clockwork conservatory maze (v4)
 // (Node 22, standard library only). The game is this directory's game/
 // folder, plain static files a desktop browser loads offline
 // (game/index.html plus its ES modules under game/src/, no library and
@@ -22,23 +22,32 @@
 // cycle. Every run is timed against par and every step counted (HUD and
 // top bar, always on screen), ending in an S/A/B/C keeper's rating,
 // stars, a stats ledger and the upgrade bench. Campaign wing-select
-// with saved stars, a daily-seed wing, three difficulties, ten
+// with saved stars, a daily-seed wing, three difficulties, seventeen
 // achievements, click-to-pathfind, a limited golden hint trail,
 // v3: moon-portal pairs join distant corridors, Old Bramble the
 // gardener gives a quest each wing (gather/chart/orchids, paid in
 // score, a heart and banked seeds), twelve named relics hide three to
 // a wing for the persistent herbarium album (C key, album strip on the
 // campaign menu), and glasshouse weather turns every 30s bending
-// combo, sight and stamina rules. Full-map overlay, pause/help
+// combo, sight and stamina rules. v4: Pippa the Pruner-Bot, a
+// clockwork rival gardener, races Wren through every wing along the
+// true path (pruning pauses at vine gates, waits at sunbeam gates,
+// rubber-banded pace, race bar + map tracker, ★600 for beating her);
+// sunbeam gates are timed walls of light across the true path with
+// brass sun-switches that hold them open; the Conservatory Atlas (G)
+// maps all eight wings as glass domes with stars, records and unlocks.
+// Full-map overlay, pause/help
 // handbook, keeper's log, particles and
 // synthesized WebAudio — no audio files, zero network requests.
 // Source split by job: game/src/maze.js (generation, portals, relics,
 // gardener placement, pathfinding), systems.js (herbarium, quests,
 // weather),
 // biomes.js (palettes), upgrades.js (the bench), audio.js (synth cues),
-// util.js (seeded RNG), game.js (gameplay, rendering, HUD, input).
+// race.js (rival race, sunbeam timing, atlas layout), util.js (seeded
+// RNG), game.js (gameplay, rendering, HUD, input).
 // WASD/arrows walk, Shift sprints on stamina, mouse charts paths and
-// presses buttons, H hint, Tab map, C album, P pause, R restart, M mute.
+// presses buttons, H hint, Tab map, C album, G atlas, P pause, R
+// restart, M mute.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
