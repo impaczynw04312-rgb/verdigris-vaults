@@ -56,6 +56,10 @@ export function createSfx(isSilent) {
       case 'quest': [523, 784, 1046, 1318].forEach((f, i) => tone(f, 0.4, 'triangle', 0.11, null, i * 0.11)); break;
       case 'weather': tone(587, 0.5, 'sine', 0.05, 880); break;
       case 'steam': tone(1200, 0.3, 'sawtooth', 0.025, 2400); break;
+      case 'switch': tone(587, 0.14, 'square', 0.07); tone(880, 0.2, 'square', 0.07, null, 0.08); tone(1174, 0.3, 'sine', 0.09, null, 0.16); break;
+      case 'beam': tone(1568, 0.22, 'sine', 0.06, 1046); break;
+      case 'rival': [740, 587, 740].forEach((f, i) => tone(f, 0.16, 'square', 0.05, null, i * 0.11)); break;
+      case 'racewin': [659, 784, 988, 1318, 1568].forEach((f, i) => tone(f, 0.36, 'triangle', 0.1, null, i * 0.1)); break;
     }
   }
   return { sfx, unlockAudio: audio };
