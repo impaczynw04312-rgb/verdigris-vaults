@@ -198,6 +198,41 @@ export function buildLevel(def, idx, seed, diffIdx) {
     taken.add(key2(npc[0], npc[1]));
   }
 
+  // v4: sunbeam gates — timed walls of light across the true path, each
+  // with a brass sun-switch on the near side that holds it open. The
+  // ten-second cycle always reopens, so these can delay but never lock.
+  const sunbeams = new Map();
+  const beamCount = 1 + (idx >= 3 ? 1 : 0) + (idx >= 6 ? 1 : 0);
+  const gateIdx = gateCells.map(g => sol.findIndex(c => c[0] === g[0] && c[1] === g[1]));
+  for (let i = 0; i < beamCount; i++) {
+    let bi = clamp(Math.floor(sol.length * (i + 1) / (beamCount + 1)) + 3, 4, sol.length - 4);
+    let guard = 0;
+    while (guard++ < sol.length) {
+      const [bx, by] = sol[bi];
+      const clear = !taken.has(key2(bx, by)) && gateIdx.every(g => Math.abs(g - bi) >= 4)
+        && [...sunbeams.keys()].every(k => { const [ox, oy] = k.split(',').map(Number); return Math.abs(ox - bx) + Math.abs(oy - by) >= 5; });
+      if (clear) break;
+      bi = 4 + ((bi - 3) % (sol.length - 7));
+    }
+    const [bx, by] = sol[bi];
+    if (taken.has(key2(bx, by))) continue;
+    const beamKey = key2(bx, by);
+    sunbeams.set(beamKey, { offset: (i * 3.7 + idx * 1.3) % 10, holdUntil: 0, solIdx: bi });
+    taken.add(beamKey);
+    // sun-switch: reachable from the door without crossing this beam,
+    // near enough to find, off the true path where possible.
+    const reach = bfs(maze, maze.start[0], maze.start[1], new Set([beamKey])).dist;
+    let cands = [...reach.keys()].map(k => k.split(',').map(Number))
+      .filter(([x, y]) => !taken.has(key2(x, y)) && reach.get(key2(x, y)) >= 3
+        && Math.abs(x - bx) + Math.abs(y - by) <= 9);
+    cands.sort((a, b) => (Math.abs(a[0] - bx) + Math.abs(a[1] - by)) - (Math.abs(b[0] - bx) + Math.abs(b[1] - by)));
+    const pick = cands[Math.floor(rng() * Math.min(5, cands.length))];
+    if (pick) {
+      items.set(key2(pick[0], pick[1]), { type: 'sunswitch', link: beamKey, phase: rng() * TAU });
+      taken.add(key2(pick[0], pick[1]));
+    }
+  }
+
   const enemies = [];
   const spawnHunter = (kind, minDist) => {
     let guard = 0;
@@ -211,5 +246,5 @@ export function buildLevel(def, idx, seed, diffIdx) {
   };
   for (let i = 0; i < def.wasps; i++) spawnHunter('wasp', 9);
   if (idx >= 4) spawnHunter('guardian', 14); // the Brass Guardian wakes in wing V
-  return { maze, gates, items, enemies, pollenTotal };
+  return { maze, gates, items, enemies, pollenTotal, sunbeams };
 }
