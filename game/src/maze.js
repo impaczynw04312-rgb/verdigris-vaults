@@ -7,6 +7,7 @@
 'use strict';
 
 import { TAU, clamp, key2, mulberry32 } from './util.js';
+import { relicsForWing } from './systems.js';
 
 // Wall bitmask per cell: N=1 E=2 S=4 W=8.
 export const DIRS = [
@@ -93,6 +94,9 @@ export function pathTo(prev, sx, sy, tx, ty) {
 // Build one wing: maze, gates on the true path, keys before their
 // gates, sun-seeds / orchids / oil / gears / thorns / steam scattered,
 // wasps placed far from the door, and the Guardian in later wings.
+// v3 adds moon-portal pairs (step in, step out at the twin ring),
+// three named relics for the herbarium album, and Old Bramble the
+// gardener, who waits mid-wing with a quest.
 export function buildLevel(def, idx, seed, diffIdx) {
   const rng = mulberry32(seed ^ (idx * 2654435761) ^ (diffIdx * 97));
   const walls = genMazeWalls(def.w, def.h, rng);
@@ -143,6 +147,56 @@ export function buildLevel(def, idx, seed, diffIdx) {
   scatter('gear', 2, 5);
   scatter('thorn', def.thorns, 4);
   scatter('steam', def.steam, 6);
+
+  // v3: three named relics for the herbarium album, off the true path.
+  for (const relic of relicsForWing(idx)) {
+    let guard = 0;
+    while (guard++ < 800) {
+      const x = Math.floor(rng() * def.w), y = Math.floor(rng() * def.h);
+      const k = key2(x, y);
+      if (taken.has(k) || (dist.get(k) ?? 0) < 5) continue;
+      items.set(k, { type: 'relic', relic: relic.id, phase: rng() * TAU });
+      taken.add(k); break;
+    }
+  }
+  // v3: moon portals — paired rings joining distant corridors. One pair
+  // per wing, two from wing V. Optional shortcuts, never required, so
+  // the gate/key solvability invariant is untouched.
+  const freeCell = (minDist, maxDist) => {
+    let best = null, guard = 0;
+    while (guard++ < 900) {
+      const x = Math.floor(rng() * def.w), y = Math.floor(rng() * def.h);
+      const k = key2(x, y), d = dist.get(k) ?? 0;
+      if (taken.has(k) || d < minDist || (maxDist && d > maxDist)) continue;
+      best = [x, y]; break;
+    }
+    return best;
+  };
+  const portalPairs = idx >= 4 ? 2 : 1;
+  for (let pair = 0; pair < portalPairs; pair++) {
+    const a = freeCell(5, Math.floor(sol.length * 0.55));
+    if (!a) break;
+    taken.add(key2(a[0], a[1]));
+    // twin: the farthest free cell we can sample from the first ring
+    let b = null, bestD = -1;
+    for (let i = 0; i < 240; i++) {
+      const x = Math.floor(rng() * def.w), y = Math.floor(rng() * def.h);
+      const k = key2(x, y);
+      if (taken.has(k) || (dist.get(k) ?? 0) < 6) continue;
+      const d = Math.abs(x - a[0]) + Math.abs(y - a[1]);
+      if (d > bestD) { bestD = d; b = [x, y]; }
+    }
+    if (!b) break;
+    taken.add(key2(b[0], b[1]));
+    items.set(key2(a[0], a[1]), { type: 'portal', pair, twin: key2(b[0], b[1]), phase: rng() * TAU });
+    items.set(key2(b[0], b[1]), { type: 'portal', pair, twin: key2(a[0], a[1]), phase: rng() * TAU });
+  }
+  // v3: Old Bramble the gardener waits mid-wing with a quest.
+  const npc = freeCell(5, Math.max(8, Math.floor(sol.length * 0.6)));
+  if (npc) {
+    items.set(key2(npc[0], npc[1]), { type: 'npc', phase: rng() * TAU });
+    taken.add(key2(npc[0], npc[1]));
+  }
 
   const enemies = [];
   const spawnHunter = (kind, minDist) => {
