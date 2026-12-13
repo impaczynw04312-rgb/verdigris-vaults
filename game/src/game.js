@@ -1,4 +1,4 @@
-// Verdigris Vaults — the clockwork conservatory maze (v3).
+// Verdigris Vaults — the clockwork conservatory maze (v4).
 // An original, complete maze game for the desktop browser: plain static
 // files, no library, no network request, synthesized WebAudio only.
 // Split by job: util.js (seeded RNG), maze.js (procedural generation,
@@ -20,7 +20,7 @@
 // V, thorn traps bite, steam vents erupt on a timer. Every run is timed
 // against par and every step counted, ending in an S/A/B/C rating,
 // stars and the upgrade bench. Campaign wing-select with saved stars,
-// a daily-seed wing, three difficulties, ten achievements,
+// a daily-seed wing, three difficulties, seventeen achievements,
 // click-to-pathfind, golden hint trails, full-map overlay, pause/help.
 // v3: moon-portal pairs join distant corridors (step in, step out at
 // the twin ring), Old Bramble the gardener waits mid-wing with a quest
@@ -29,7 +29,14 @@
 // for the persistent herbarium album (C), and glasshouse weather turns
 // every 30s — petal rain holds combos, sunbeams widen sight, mist
 // thins it, pollen breeze refills stamina.
-// WASD/arrows + Shift sprint + mouse · C herbarium album.
+// v4: Pippa the Pruner-Bot, a clockwork rival gardener, races Wren
+// through every wing along the true path — she prunes through vine
+// gates, waits at sunbeam gates and rubber-bands against your progress;
+// beat her to the Sun Gate for a race bonus. Sunbeam gates are timed
+// walls of light across the true path with brass sun-switches that hold
+// them open. The Conservatory Atlas (G) maps all eight wings as glass
+// domes on a keeper's path with stars, records and unlock progression.
+// WASD/arrows + Shift sprint + mouse · C herbarium album · G atlas.
 'use strict';
 
 import { TAU, clamp, lerp, hash2, fmtTime, key2 } from './util.js';
@@ -38,6 +45,7 @@ import { biomeForWing } from './biomes.js';
 import { UPGRADES, upgradeLevel, upgradeCost, buyUpgrade, applyUpgradeEffects, } from './upgrades.js';
 import { createSfx } from './audio.js';
 import { RELICS, WEATHERS, questFor, QUEST_REWARD } from './systems.js';
+import { sunbeamOpen, sunbeamFlipIn, createRival, updateRival, rivalProgress, RACE_BONUS, ATLAS_NODES } from './race.js';
 
 // ---------------------------------------------------------------- config
 const W = 1280, H = 720;
@@ -73,6 +81,9 @@ const ACHIEVEMENTS = [
   ['quest', 'Bramble’s Friend', 'finish a gardener quest'],
   ['relic', 'Relic Hunter', 'ink a relic into the album'],
   ['album-full', 'Herbarium Complete', 'collect all twelve relics'],
+  ['rival', 'Out-Pruned Pippa', 'beat the rival gardener to the Sun Gate'],
+  ['sunswitch', 'Sunbeam Tamer', 'hold a sunbeam gate open with its switch'],
+  ['atlas', 'Atlas Keeper', 'clear all eight wings of the conservatory'],
 ];
 
 // ---------------------------------------------------------------- state
@@ -113,6 +124,7 @@ const G = {
   sightBonus: 0, speedMul: 1, daily: false,
   relicsFound: 0, portalCd: 0, quest: null, dialog: null,
   weatherIdx: 0, weatherT: 0,
+  rival: null, sunbeams: new Map(), distToExit: new Map(), switchesPressed: 0, raceLead: 0,
   buttons: [],              // {x,y,w,h,label,act,hot}
 };
 const diff = () => DIFFS[G.diff];
@@ -124,6 +136,10 @@ function startLevel(idx, seed) {
   const built = buildLevel(LEVELS[idx], idx, G.seed, G.diff);
   G.maze = built.maze; G.gates = built.gates; G.items = built.items;
   G.enemies = built.enemies; G.pollenTotal = built.pollenTotal;
+  G.sunbeams = built.sunbeams || new Map();
+  G.distToExit = bfs(G.maze, G.maze.exit[0], G.maze.exit[1], null).dist;
+  G.rival = createRival(G.maze.solution, LEVELS[idx].par, G.diff);
+  G.switchesPressed = 0; G.raceLead = 0;
   const [sx, sy] = G.maze.start;
   Object.assign(G.player, { x: sx, y: sy, px: sx, py: sy, fx: sx, fy: sy, tx: sx, ty: sy, moveT: 1, dir: 1, face: 'E', invuln: 0, slow: 0 });
   G.queue = [];
@@ -148,6 +164,7 @@ function startLevel(idx, seed) {
   log(`${LEVELS[idx].keys} vine gate${LEVELS[idx].keys > 1 ? 's bar' : ' bars'} the true path. Brass keys hide in dead ends.`, '#bfe8d2');
   log(`🌱 Old Bramble waits in the hedges — quest: ${G.quest.label.toLowerCase()}.`, '#b8e8a8');
   log(`${weather().icon} ${weather().name}: ${weather().blurb}. Moon portals join distant corridors.`, '#bfe8ff');
+  log(`⚙ Pippa the Pruner-Bot races you to the Sun Gate — beat her for ★${RACE_BONUS}. Sunbeam gates cycle; brass switches hold them open.`, '#ffb8e8');
 }
 function log(msg, color) {
   G.log.unshift({ msg, color: color || '#cfe8da', t: G.tGlobal });
@@ -226,8 +243,18 @@ const exploredPct = () => Math.round(100 * G.explored.size / (G.maze.w * G.maze.
 function blockedSet(allowGateWithKey) {
   const s = new Set();
   for (const [k, g] of G.gates) if (!g.open && !(allowGateWithKey && G.keysHeld > 0)) s.add(k);
+  // closed sunbeam gates are walls of light — to Wren, wasps and paths
+  for (const [k, beam] of G.sunbeams) if (!sunbeamOpen(beam, G.timer)) s.add(k);
   return s;
 }
+// Race progress 0..1 for Wren: BFS distance to the Sun Gate, normalised
+// by the door-to-gate distance. Pippa's is her place along the solution.
+function playerProgress() {
+  const total = G.distToExit.get(key2(G.maze.start[0], G.maze.start[1])) || 1;
+  const left = G.distToExit.get(key2(G.player.x, G.player.y));
+  return left === undefined ? 0 : clamp(1 - left / total, 0, 1);
+}
+const pippaProgress = () => G.rival ? rivalProgress(G.rival, G.maze.solution) : 0;
 function tryStep(dx, dy) {
   const p = G.player;
   if (p.moveT < 1) return false;
@@ -235,6 +262,11 @@ function tryStep(dx, dy) {
   if (nx < 0 || ny < 0 || nx >= G.maze.w || ny >= G.maze.h) return false;
   const d = DIRS.find(dd => dd.dx === dx && dd.dy === dy);
   if (G.maze.walls[p.y * G.maze.w + p.x] & d.bit) { bump(); return false; }
+  const beam = G.sunbeams.get(key2(nx, ny));
+  if (beam && !sunbeamOpen(beam, G.timer)) {
+    log(`A sunbeam gate bars the way — it turns in ${Math.ceil(sunbeamFlipIn(beam, G.timer))}s, or find its brass sun-switch.`, '#ffe9a8');
+    sfx('beam'); bump(); return false;
+  }
   const gate = G.gates.get(key2(nx, ny));
   if (gate && !gate.open) {
     if (G.keysHeld > 0) {
@@ -328,6 +360,19 @@ function arriveCell() {
       }
     } else if (item.type === 'npc') {
       talkToNpc();
+    } else if (item.type === 'sunswitch') {
+      const beam = G.sunbeams.get(item.link);
+      if (beam) {
+        const wasOpen = sunbeamOpen(beam, G.timer);
+        beam.holdUntil = G.timer + 12;
+        G.switchesPressed++;
+        const pts = Math.round(75 * mul);
+        G.score += pts;
+        floater(p.x, p.y, `SUN-SWITCH — gate held open +${pts}`, '#ffe9a8');
+        log(wasOpen ? 'Brass sun-switch pressed: the sunbeam gate holds open 12s.' : 'Brass sun-switch pressed: the sunbeam gate flares open for 12s!', '#ffe9a8');
+        burst(p.x, p.y, '#ffd76a', 24);
+        sfx('switch'); award('sunswitch');
+      }
     } else if (item.type === 'steam') {
       // standing on a vent when it erupts hurts; checked in update
     }
@@ -375,10 +420,22 @@ function clickPath(tx, ty) {
   // click-paths walk the hedges; only step into a portal when it is the target
   for (const [k, it] of G.items) if (it.type === 'portal' && k !== key2(tx, ty)) blocked.add(k);
   const { prev } = bfs(G.maze, G.player.x, G.player.y, blocked);
-  const path = pathTo(prev, G.player.x, G.player.y, tx, ty);
+  let path = pathTo(prev, G.player.x, G.player.y, tx, ty);
+  if (!path) {
+    // a closed sunbeam gate may be the only bar: chart up to the light
+    // and wait there — it turns within seconds, or its switch holds it
+    const noBeams = new Set([...blocked].filter(k => !G.sunbeams.has(k)));
+    const retry = bfs(G.maze, G.player.x, G.player.y, noBeams);
+    const full = pathTo(retry.prev, G.player.x, G.player.y, tx, ty);
+    if (full) {
+      const cut = full.findIndex(([x, y]) => { const b = G.sunbeams.get(key2(x, y)); return b && !sunbeamOpen(b, G.timer); });
+      path = cut > 1 ? full.slice(0, cut) : null;
+      if (path) log('☀ A sunbeam gate bars that route — path charted to the light. It turns soon; the brass switch holds it open.', '#ffe9a8');
+    }
+  }
   if (!path || path.length < 2) { if (!path) log('No mapped route there yet.', '#ffb08a'); return; }
   G.queue = path.slice(1);
-  log(`Path charted: ${G.queue.length} steps.`, '#bfe8d2');
+  if (!G.log[0] || !G.log[0].msg.startsWith('☀')) log(`Path charted: ${G.queue.length} steps.`, '#bfe8d2');
   sfx('click');
 }
 function winLevel() {
@@ -387,12 +444,17 @@ function winLevel() {
   const timeBonus = Math.max(0, Math.round((def.par - G.timer) * 4 * mul));
   const mapBonus = Math.round(exploredPct() * 2 * mul);
   const heartBonus = G.hearts * Math.round(50 * mul);
-  G.score += 500 * mul + timeBonus + mapBonus + heartBonus;
+  const raceWon = !!(G.rival && !G.rival.finished);
+  const raceBonus = raceWon ? Math.round(RACE_BONUS * mul) : 0;
+  const raceMargin = G.rival && G.rival.finished
+    ? Math.round(G.timer - G.rival.finishTime)
+    : Math.round((1 - pippaProgress()) * def.par);
+  G.score += 500 * mul + timeBonus + mapBonus + heartBonus + raceBonus;
   const ratio = G.timer / def.par;
   const rating = ratio <= 0.75 && G.hurt === 0 ? 'S' : ratio <= 1 ? 'A' : ratio <= 1.5 ? 'B' : 'C';
   const stars = rating === 'S' || rating === 'A' ? 3 : rating === 'B' ? 2 : 1;
   save.seeds += G.pollen; // sun-seeds bank for the upgrade bench
-  G.winInfo = { time: G.timer, moves: G.moves, score: Math.round(G.score), rating, stars, timeBonus, mapBonus, heartBonus, explored: exploredPct(), seedsBanked: G.pollen };
+  G.winInfo = { time: G.timer, moves: G.moves, score: Math.round(G.score), rating, stars, timeBonus, mapBonus, heartBonus, raceBonus, raceWon, raceMargin, explored: exploredPct(), seedsBanked: G.pollen };
   G.phase = 'win';
   save.unlocked = Math.max(save.unlocked, Math.min(LEVELS.length, G.level + 2));
   const prevBest = save.best[G.level];
@@ -402,8 +464,11 @@ function winLevel() {
   if (G.hurt === 0) { award('untouched'); if (G.enemies.length) award('wasp-dodger'); }
   if (def.par - G.timer >= 30) award('swift');
   if (G.level >= 3) award('half-vaults');
-  if (G.level === LEVELS.length - 1) award('sun-gate');
+  if (G.level === LEVELS.length - 1) { award('sun-gate'); award('atlas'); }
+  if (raceWon) { award('rival'); sfx('racewin'); }
   log(`The Sun Gate opens. ${def.name} cleared in ${fmtTime(G.timer)} — rating ${rating}.`, '#ffe9a8');
+  log(raceWon ? `⚙ You out-pruned Pippa (she was ${Math.round(pippaProgress() * 100)}% there) — race bonus +${raceBonus}!`
+    : `⚙ Pippa beat you to the gate by ${raceMargin}s. The hedges remember.`, '#ffb8e8');
   for (let i = 0; i < 5; i++) burst(G.maze.exit[0], G.maze.exit[1], ['#ffd76a', '#7fd08a', '#ffb8d8', '#bfe8ff', '#ffe9a8'][i], 34);
   sfx('win');
 }
@@ -483,6 +548,20 @@ function update(dt) {
     let anyVisible = false;
     for (const [k, it] of G.items) if (it.type === 'steam' && G.visible.has(k)) anyVisible = true;
     if (anyVisible) sfx('steam');
+  }
+
+  // Pippa the Pruner-Bot races the true path once Wren has started
+  if (G.started && G.rival && !G.rival.finished) {
+    updateRival(G.rival, G.maze.solution, dt, G.timer, playerProgress(), {
+      gateAt: (k) => G.gates.get(k),
+      sunbeamClosedAt: (k) => { const b = G.sunbeams.get(k); return !!b && !sunbeamOpen(b, G.timer); },
+      onPrune: () => log('⚙ Pippa pauses to prune through a vine gate — your chance!', '#ffb8e8'),
+      onFinish: () => { log('⚙ Pippa reached the Sun Gate first! Finish for the margin ledger.', '#ff9ad8'); sfx('rival'); },
+    });
+    const lead = playerProgress() - pippaProgress();
+    if (lead > 0.04 && G.raceLead <= 0.04) log('⚙ You pull ahead of Pippa!', '#b8e8a8');
+    if (lead < -0.04 && G.raceLead >= -0.04) log('⚙ Pippa pulls ahead — sprint, keeper!', '#ffb8e8');
+    G.raceLead = lead;
   }
 
   // clockwork wasps: chase within scent range, otherwise patrol
@@ -637,7 +716,7 @@ function drawMaze() {
       ? (checker ? `hsl(${fh},62%,74%)` : `hsl(${fh},55%,66%)`)
       : G.explored.has(k)
         ? (checker ? `hsl(${fh},48%,58%)` : `hsl(${fh},42%,51%)`)
-        : (checker ? `hsl(${fh},30%,40%)` : `hsl(${fh},26%,35%)`);
+        : (checker ? `hsl(${fh},38%,50%)` : `hsl(${fh},32%,44%)`);
     ctx.fillRect(px, py, cs + 1, cs + 1);
     // stone flecks + tiny sprouts, deterministic per tile
     const h1 = hash2(x, y, G.seed);
@@ -674,7 +753,7 @@ function drawMaze() {
   for (const [k, item] of G.items) {
     const [x, y] = k.split(',').map(Number);
     if (x < x0 || x > x1 || y < y0 || y > y1) continue;
-    if (['portal', 'relic', 'npc'].includes(item.type)) continue;
+    if (['portal', 'relic', 'npc', 'sunswitch'].includes(item.type)) continue;
     if (!G.visible.has(k) && item.type !== 'key') continue;
     if (!G.explored.has(k)) continue;
     drawItem(item, cellPx(x) + cs / 2, cellPy(y) + cs / 2, cs, G.visible.has(k));
@@ -690,7 +769,7 @@ function drawMaze() {
   // hedge walls
   for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
     const px = cellPx(x), py = cellPy(y), bits = maze.walls[y * maze.w + x];
-    const dim = G.visible.has(key2(x, y)) ? 1 : G.explored.has(key2(x, y)) ? 0.86 : 0.6;
+    const dim = G.visible.has(key2(x, y)) ? 1 : G.explored.has(key2(x, y)) ? 0.92 : 0.78;
     ctx.lineCap = 'round';
     const seg = (ax, ay, bx2, by2) => {
       ctx.strokeStyle = `hsla(${hue},48%,${13 * dim + 4}%,1)`; ctx.lineWidth = cs * 0.34;
@@ -733,24 +812,30 @@ function drawMaze() {
   for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
     const k = key2(x, y), px = cellPx(x), py = cellPy(y);
     if (!G.explored.has(k)) {
-      ctx.fillStyle = 'rgba(16,42,52,0.34)'; ctx.fillRect(px - 1, py - 1, cs + 2, cs + 2);
+      ctx.fillStyle = 'rgba(16,42,52,0.18)'; ctx.fillRect(px - 1, py - 1, cs + 2, cs + 2);
       const hf = hash2(x, y, G.seed ^ 7);
       if (hf > 0.6) {
         ctx.fillStyle = 'rgba(90,160,120,0.10)';
         ctx.beginPath(); ctx.ellipse(px + cs * hf, py + cs * (1 - hf * 0.7), cs * 0.3, cs * 0.16, hf * 3, 0, TAU); ctx.fill();
       }
     } else if (!G.visible.has(k)) {
-      ctx.fillStyle = 'rgba(16,42,52,0.13)'; ctx.fillRect(px - 1, py - 1, cs + 2, cs + 2);
+      ctx.fillStyle = 'rgba(16,42,52,0.07)'; ctx.fillRect(px - 1, py - 1, cs + 2, cs + 2);
     }
   }
   // v3 landmarks over the hedges: moon portals, relics, Old Bramble
   for (const [k, item] of G.items) {
-    if (!['portal', 'relic', 'npc'].includes(item.type)) continue;
+    if (!['portal', 'relic', 'npc', 'sunswitch'].includes(item.type)) continue;
     const [x, y] = k.split(',').map(Number);
     if (x < x0 || x > x1 || y < y0 || y > y1) continue;
     if (!G.explored.has(k)) continue;
     if (item.type === 'npc' && !G.visible.has(k)) continue;
     drawItem(item, cellPx(x) + cs / 2, cellPy(y) + cs / 2, cs, G.visible.has(k));
+  }
+  // sunbeam gates over the hedges: walls of light must read at a glance
+  for (const [k, beam] of G.sunbeams) {
+    const [x, y] = k.split(',').map(Number);
+    if (x < x0 || x > x1 || y < y0 || y > y1) continue;
+    if (G.explored.has(k)) drawSunbeam(x, y, beam, cs);
   }
   // lantern glow around Wren
   {
@@ -766,6 +851,7 @@ function drawMaze() {
     if (!G.visible.has(key2(Math.round(e.px), Math.round(e.py)))) continue;
     drawWasp(e, cs);
   }
+  drawRival(cs);
   drawPlayer(cs);
   // particles + floaters
   for (const p of G.particles) {
@@ -784,11 +870,13 @@ function drawMaze() {
   drawBeacon(cs);
   drawDialog();
   // objective ribbon
-  ctx.fillStyle = 'rgba(6,24,17,0.9)'; rr(VIEW.x + 14, VIEW.y + VIEW.h - 44, 700, 32, 9); ctx.fill();
-  ctx.strokeStyle = 'rgba(201,138,75,0.65)'; ctx.lineWidth = 1.4; rr(VIEW.x + 14, VIEW.y + VIEW.h - 44, 700, 32, 9); ctx.stroke();
+  ctx.fillStyle = 'rgba(6,24,17,0.9)'; rr(VIEW.x + 14, VIEW.y + VIEW.h - 44, 772, 32, 9); ctx.fill();
+  ctx.strokeStyle = 'rgba(201,138,75,0.65)'; ctx.lineWidth = 1.4; rr(VIEW.x + 14, VIEW.y + VIEW.h - 44, 772, 32, 9); ctx.stroke();
   const qTxt = !G.quest ? '' : G.quest.rewarded ? ' · 🌱 quest done'
     : ` · 🌱 quest ${questProgress()}/${G.quest.target}${questDone() ? ' — return to Bramble!' : ''}`;
-  text(`◎ Reach the SUN GATE · 🗝 keys open gates${qTxt} · ${weather().icon} ${weather().name}`,
+  const raceTxt = G.rival && G.rival.finished ? ' · ⚙ Pippa finished — chase the margin!'
+    : ` · ⚙ race: you ${Math.round(playerProgress() * 100)}% vs Pippa ${Math.round(pippaProgress() * 100)}%`;
+  text(`◎ Reach the SUN GATE${raceTxt}${qTxt} · ${weather().icon} ${weather().name}`,
     VIEW.x + 28, VIEW.y + VIEW.h - 27, 12.5, '#ffe9a8', 'left', 600, 'Verdana, sans-serif');
   if (G.flash > 0) { ctx.fillStyle = `rgba(255,90,70,${G.flash * 0.55})`; ctx.fillRect(VIEW.x, VIEW.y, VIEW.w, VIEW.h); }
   ctx.restore();
@@ -917,6 +1005,22 @@ function drawItem(item, cx, cy, cs, visible) {
     ctx.beginPath(); ctx.arc(cs * 0.3, -cs * 0.58 + Math.sin(t * 3.4) * 2, 10, 0, TAU); ctx.fill();
     text(mark, cs * 0.3, -cs * 0.57 + Math.sin(t * 3.4) * 2, 13, '#2a1e08', 'center', 700, 'Verdana, sans-serif');
     text('OLD BRAMBLE', 0, -cs * 0.8, 10, 'rgba(216,255,200,0.95)', 'center', 700, 'Verdana, sans-serif');
+  } else if (item.type === 'sunswitch') {
+    // brass sun dial plate: step on it to hold its sunbeam gate open
+    const beam = G.sunbeams.get(item.link);
+    const held = beam && G.timer < beam.holdUntil;
+    const glow = ctx.createRadialGradient(0, 0, 1, 0, 0, cs * 0.55);
+    glow.addColorStop(0, held ? 'rgba(255,215,106,0.85)' : 'rgba(255,215,106,0.45)');
+    glow.addColorStop(1, 'rgba(255,215,106,0)');
+    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(0, 0, cs * 0.55, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#8a5a30'; ctx.beginPath(); ctx.arc(0, cs * 0.08, cs * 0.3, 0, TAU); ctx.fill();
+    ctx.fillStyle = held ? '#ffd76a' : '#c98a4b'; ctx.beginPath(); ctx.arc(0, cs * 0.08, cs * 0.24, 0, TAU); ctx.fill();
+    ctx.save(); ctx.translate(0, cs * 0.08); ctx.rotate(t * (held ? 2.2 : 0.5));
+    ctx.strokeStyle = '#fff3c4'; ctx.lineWidth = 2.6;
+    for (let i = 0; i < 8; i++) { const a = i * TAU / 8; ctx.beginPath(); ctx.moveTo(Math.cos(a) * cs * 0.1, Math.sin(a) * cs * 0.1); ctx.lineTo(Math.cos(a) * cs * 0.19, Math.sin(a) * cs * 0.19); ctx.stroke(); }
+    ctx.restore();
+    ctx.fillStyle = '#fff3c4'; ctx.beginPath(); ctx.arc(0, cs * 0.08, cs * 0.08, 0, TAU); ctx.fill();
+    if (visible) text(held ? 'HELD OPEN' : 'SUN-SWITCH', 0, -cs * 0.42, 9.5, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
   } else if (item.type === 'steam') {
     ctx.fillStyle = '#6a7a82'; ctx.beginPath(); ctx.ellipse(0, cs * 0.22, cs * 0.3, cs * 0.13, 0, 0, TAU); ctx.fill();
     ctx.fillStyle = '#46545c'; ctx.beginPath(); ctx.ellipse(0, cs * 0.2, cs * 0.2, cs * 0.08, 0, 0, TAU); ctx.fill();
@@ -988,6 +1092,96 @@ function drawDialog() {
   text(G.dialog.body, x + 92, y + 44, 13.5, '#eafff2', 'left', 600, 'Verdana, sans-serif');
   text(G.dialog.sub, x + 92, y + 66, 12, '#ffe9a8', 'left', 500, 'Verdana, sans-serif');
 }
+// A sunbeam gate: a wall of timed light. Closed = solid gold rays with
+// countdown pips; open = a faint shimmer you can walk through; the last
+// second before it shuts flashes as a warning.
+function drawSunbeam(x, y, beam, cs) {
+  const px = cellPx(x), py = cellPy(y), cx = px + cs / 2, cy = py + cs / 2, t = G.tGlobal;
+  const open = sunbeamOpen(beam, G.timer);
+  const flip = sunbeamFlipIn(beam, G.timer);
+  const warn = open && flip < 1 && G.timer >= beam.holdUntil;
+  ctx.save();
+  // brass posts either side
+  for (const sx of [px + 3, px + cs - 3]) {
+    ctx.fillStyle = '#8a5a30'; rr(sx - 3, py + 2, 6, cs - 4, 3); ctx.fill();
+    ctx.fillStyle = '#f4c542'; ctx.beginPath(); ctx.arc(sx, py + 5, 4, 0, TAU); ctx.fill();
+  }
+  if (open) {
+    ctx.fillStyle = warn && Math.floor(t * 8) % 2 ? 'rgba(255,160,80,0.34)' : 'rgba(255,233,168,0.16)';
+    ctx.fillRect(px + 5, py + 3, cs - 10, cs - 6);
+    ctx.strokeStyle = 'rgba(255,215,106,0.5)'; ctx.lineWidth = 1.6; ctx.setLineDash([4, 5]);
+    ctx.beginPath(); ctx.moveTo(cx, py + 4); ctx.lineTo(cx, py + cs - 4); ctx.stroke();
+    ctx.setLineDash([]);
+  } else {
+    const glow = ctx.createRadialGradient(cx, cy, 2, cx, cy, cs * 0.85);
+    glow.addColorStop(0, 'rgba(255,215,106,0.55)'); glow.addColorStop(1, 'rgba(255,215,106,0)');
+    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(cx, cy, cs * 0.85, 0, TAU); ctx.fill();
+    ctx.fillStyle = 'rgba(255,190,60,0.42)'; ctx.fillRect(px + 5, py + 3, cs - 10, cs - 6);
+    for (let i = 0; i < 6; i++) {
+      const rx = px + cs * (0.16 + i * 0.135);
+      ctx.strokeStyle = i % 2 ? '#ffd76a' : '#fff3c4'; ctx.lineWidth = 3.2; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(rx, py + 4 + Math.sin(t * 9 + i * 2) * 2);
+      ctx.lineTo(rx + Math.sin(t * 7 + i) * 3, py + cs - 4); ctx.stroke();
+    }
+    // sun disc at the heart of the light wall
+    ctx.fillStyle = '#ffd76a'; ctx.beginPath(); ctx.arc(cx, cy, cs * 0.16, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#fff3c4'; ctx.beginPath(); ctx.arc(cx, cy, cs * 0.09, 0, TAU); ctx.fill();
+  }
+  // countdown pips: seconds until the light turns
+  const pips = Math.ceil(flip);
+  for (let i = 0; i < Math.min(pips, 6); i++) {
+    ctx.fillStyle = open ? 'rgba(127,208,138,0.95)' : '#ffd76a';
+    ctx.beginPath(); ctx.arc(cx - 15 + i * 6, py - 4, 2.2, 0, TAU); ctx.fill();
+  }
+  text(open ? (G.timer < beam.holdUntil ? 'SUNBEAM HELD' : 'SUNBEAM OPEN') : 'SUNBEAM GATE',
+    cx, py + cs + 9, 9.5, open ? '#b8e8a8' : '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
+  ctx.restore();
+}
+
+// Pippa the Pruner-Bot: magenta clockwork gardener with shears and a
+// wind-up key, racing the true path. Drawn when her tile is charted;
+// the cartographer's map always tracks her.
+function drawRival(cs) {
+  const r = G.rival;
+  if (!r || r.finished) return;
+  if (!G.explored.has(key2(Math.round(r.px), Math.round(r.py)))) return;
+  const cx = cellPx(r.px) + cs / 2, cy = cellPy(r.py) + cs / 2;
+  const bob = Math.abs(Math.sin(r.bob * 10)) * 2.6;
+  ctx.save(); ctx.translate(cx, cy);
+  ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.beginPath(); ctx.ellipse(0, cs * 0.36, cs * 0.26, cs * 0.1, 0, 0, TAU); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,122,200,0.9)'; ctx.lineWidth = 2.4;
+  ctx.beginPath(); ctx.ellipse(0, cs * 0.36, cs * 0.31 + Math.sin(G.tGlobal * 5) * 1.6, cs * 0.12, 0, 0, TAU); ctx.stroke();
+  ctx.translate(0, -bob);
+  // magenta cloak + brass trim
+  ctx.fillStyle = '#a83a78';
+  ctx.beginPath(); ctx.moveTo(-cs * 0.2, cs * 0.34); ctx.quadraticCurveTo(-cs * 0.27, -cs * 0.05, -cs * 0.1, -cs * 0.18);
+  ctx.lineTo(cs * 0.14, -cs * 0.18); ctx.quadraticCurveTo(cs * 0.25, cs * 0.05, cs * 0.2, cs * 0.34);
+  ctx.quadraticCurveTo(0, cs * 0.26, -cs * 0.2, cs * 0.34); ctx.fill();
+  ctx.strokeStyle = '#f4c542'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(-cs * 0.14, cs * 0.3); ctx.quadraticCurveTo(0, cs * 0.22, cs * 0.14, cs * 0.3); ctx.stroke();
+  // clockwork head: brass dome, gear eye, wind-up key spinning
+  ctx.fillStyle = '#e8b8d8'; ctx.beginPath(); ctx.arc(cs * 0.02, -cs * 0.26, cs * 0.15, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#d9a84e';
+  ctx.beginPath(); ctx.ellipse(cs * 0.01, -cs * 0.37, cs * 0.17, cs * 0.13, 0, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = '#7a2a58'; ctx.beginPath(); ctx.arc(cs * 0.09, -cs * 0.27, 2.4, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#ff7ac8'; ctx.beginPath(); ctx.arc(cs * 0.09, -cs * 0.27, 1.2, 0, TAU); ctx.fill();
+  ctx.save(); ctx.translate(-cs * 0.2, -cs * 0.34); ctx.rotate(r.bob * 6);
+  ctx.strokeStyle = '#f4c542'; ctx.lineWidth = 2.6;
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(-cs * 0.14, 0); ctx.stroke();
+  ctx.beginPath(); ctx.arc(-cs * 0.19, -cs * 0.06, cs * 0.06, 0, TAU); ctx.stroke();
+  ctx.beginPath(); ctx.arc(-cs * 0.19, cs * 0.06, cs * 0.06, 0, TAU); ctx.stroke();
+  ctx.restore();
+  // shears, snipping as she runs
+  const snip = Math.sin(r.bob * 14) * 0.35;
+  ctx.strokeStyle = '#d8e4ea'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(cs * 0.18, cs * 0.06); ctx.lineTo(cs * 0.42, cs * 0.06 - Math.sin(snip) * cs * 0.16); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cs * 0.18, cs * 0.14); ctx.lineTo(cs * 0.42, cs * 0.14 + Math.sin(snip) * cs * 0.16); ctx.stroke();
+  ctx.fillStyle = '#f4c542'; ctx.beginPath(); ctx.arc(cs * 0.2, cs * 0.1, 3, 0, TAU); ctx.fill();
+  if (r.wait > 0) text('✂ pruning…', 0, -cs * 0.62, 10, '#ffb8e8', 'center', 700, 'Verdana, sans-serif');
+  ctx.restore();
+  text('⚙ PIPPA', cx, cy - cs * 0.8, 10.5, 'rgba(255,184,232,0.95)', 'center', 700, 'Verdana, sans-serif');
+}
+
 function drawGate(x, y, open, cs) {
   const px = cellPx(x), py = cellPy(y), cx = px + cs / 2, cy = py + cs / 2;
   ctx.save();
@@ -1217,6 +1411,18 @@ function drawMinimap(x, y, w, h) {
       text('!', mx + (ix + 0.5) * cw, my + (iy + 0.5) * ch + 0.5, 9, '#0c2a1e', 'center', 700, 'Verdana, sans-serif');
     }
   }
+  for (const [k, item] of G.items) {
+    if (item.type !== 'sunswitch' || !G.explored.has(k)) continue;
+    const [ix, iy] = k.split(',').map(Number);
+    ctx.fillStyle = '#ffe9a8'; ctx.beginPath(); ctx.arc(mx + (ix + 0.5) * cw, my + (iy + 0.5) * ch, 3.2, 0, TAU); ctx.fill();
+    ctx.strokeStyle = '#c98a4b'; ctx.lineWidth = 1.4; ctx.beginPath(); ctx.arc(mx + (ix + 0.5) * cw, my + (iy + 0.5) * ch, 4.6, 0, TAU); ctx.stroke();
+  }
+  for (const [k, beam] of G.sunbeams) {
+    if (!G.explored.has(k)) continue;
+    const [ix, iy] = k.split(',').map(Number);
+    ctx.fillStyle = sunbeamOpen(beam, G.timer) ? 'rgba(255,233,168,0.55)' : '#ffb02e';
+    ctx.fillRect(mx + ix * cw + 1, my + iy * ch + 1, cw - 2, ch - 2);
+  }
   for (const [k, gate] of G.gates) {
     if (!G.explored.has(k)) continue;
     const [gx, gy] = k.split(',').map(Number);
@@ -1239,6 +1445,12 @@ function drawMinimap(x, y, w, h) {
   const p = G.player;
   ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(mx + (p.px + 0.5) * cw, my + (p.py + 0.5) * ch, 4.6, 0, TAU); ctx.fill();
   ctx.strokeStyle = '#1f7a68'; ctx.lineWidth = 2.2; ctx.beginPath(); ctx.arc(mx + (p.px + 0.5) * cw, my + (p.py + 0.5) * ch, 4.6, 0, TAU); ctx.stroke();
+  if (G.rival && !G.rival.finished) { // Pippa tracker: the race is always on the map
+    const rx = mx + (G.rival.px + 0.5) * cw, ry = my + (G.rival.py + 0.5) * ch;
+    ctx.fillStyle = '#ff7ac8';
+    ctx.beginPath(); ctx.moveTo(rx, ry - 6); ctx.lineTo(rx + 5, ry); ctx.lineTo(rx, ry + 6); ctx.lineTo(rx - 5, ry); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.4; ctx.stroke();
+  }
   for (const e of G.enemies) {
     if (!G.visible.has(key2(Math.round(e.px), Math.round(e.py)))) continue;
     const guardian = e.kind === 'guardian';
@@ -1264,9 +1476,9 @@ function button(x, y, w, h, label, act, hot, fontSize) {
 
 function drawPanel() {
   const x = PANEL.x, y = PANEL.y, w = PANEL.w;
-  drawMinimap(x, y, w, 230);
+  drawMinimap(x, y, w, 212);
   const def = levelDef();
-  let cy = y + 238;
+  let cy = y + 220;
   const bw = (w - 16) / 3;
   statBox(x, cy, bw, '⏱ TIME / PAR', fmtTime(G.timer) + ' / ' + fmtTime(def.par), G.timer > def.par ? '#ffb08a' : '#ffe9a8');
   statBox(x + bw + 8, cy, bw, '👣 STEPS', String(G.moves), '#eafff2');
@@ -1294,33 +1506,48 @@ function drawPanel() {
   text(`orchids ${G.orchids} · gates ${G.gatesOpened}/${def.keys}`, x + w - 14, cy + 34, 11, '#cfe8da', 'right', 600, 'Verdana, sans-serif');
   cy += 52;
   // quest + weather + album strip (v3 systems, always on screen)
-  ctx.fillStyle = 'rgba(10,36,26,0.92)'; rr(x, cy, w, 42, 8); ctx.fill();
-  ctx.strokeStyle = 'rgba(127,208,138,0.55)'; rr(x, cy, w, 42, 8); ctx.stroke();
+  ctx.fillStyle = 'rgba(10,36,26,0.92)'; rr(x, cy, w, 78, 8); ctx.fill();
+  ctx.strokeStyle = 'rgba(127,208,138,0.55)'; rr(x, cy, w, 78, 8); ctx.stroke();
   const qLine = !G.quest ? '🌱 no quest'
     : G.quest.rewarded ? '🌱 Quest complete — Bramble approves ✓'
     : `🌱 Quest: ${G.quest.label} — ${questProgress()}/${G.quest.target}${questDone() ? ' · return to Bramble!' : G.quest.accepted ? '' : ' · find Old Bramble !'}`;
   text(qLine, x + 12, cy + 13, 12, '#b8e8a8', 'left', 700, 'Verdana, sans-serif');
   text(`${weather().icon} ${weather().name} — ${weather().blurb}`, x + 12, cy + 31, 11, '#bfe8ff', 'left', 600, 'Verdana, sans-serif');
   text(`📖 ${Object.keys(save.album).length}/${RELICS.length}`, x + w - 12, cy + 31, 12, '#ffb8d8', 'right', 700, 'Verdana, sans-serif');
-  cy += 50;
+  // v4 race bar: Wren vs Pippa to the Sun Gate, always on screen
+  const youP = playerProgress(), pipP = pippaProgress();
+  text(G.rival && G.rival.finished ? '⚙ RACE — Pippa finished first!' : `⚙ RACE TO THE SUN GATE — beat Pippa for ★${RACE_BONUS}`,
+    x + 12, cy + 47, 11.5, '#ffb8e8', 'left', 700, 'Verdana, sans-serif');
+  const rbX = x + 12, rbW = w - 24, rbY = cy + 56;
+  ctx.fillStyle = 'rgba(255,255,255,0.13)'; rr(rbX, rbY, rbW, 9, 4); ctx.fill();
+  ctx.fillStyle = '#7fd08a'; rr(rbX, rbY, rbW * youP, 9, 4); ctx.fill();
+  ctx.fillStyle = '#ff7ac8'; ctx.beginPath(); ctx.arc(rbX + rbW * pipP, rbY + 4.5, 6, 0, TAU); ctx.fill();
+  ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.arc(rbX + rbW * pipP, rbY + 4.5, 6, 0, TAU); ctx.stroke();
+  text('☀', rbX + rbW - 2, rbY + 4.5, 13, '#ffd76a', 'right', 700, 'Verdana, sans-serif');
+  text(`you ${Math.round(youP * 100)}% · Pippa ${Math.round(pipP * 100)}%${G.rival && G.rival.wait > 0 ? ' (pruning…)' : ''}`,
+    x + 12, cy + 72, 10.5, '#cfe8da', 'left', 600, 'Verdana, sans-serif');
+  const beams = [...G.sunbeams.values()];
+  if (beams.length) text(beams.map(b => sunbeamOpen(b, G.timer) ? '☀ open' : `☀ shut ${Math.ceil(sunbeamFlipIn(b, G.timer))}s`).join(' · '),
+    x + w - 12, cy + 72, 10.5, '#ffe9a8', 'right', 600, 'Verdana, sans-serif');
+  cy += 86;
   // keeper's log
-  ctx.fillStyle = 'rgba(6,24,17,0.88)'; rr(x, cy, w, 84, 8); ctx.fill();
-  ctx.strokeStyle = 'rgba(201,138,75,0.4)'; rr(x, cy, w, 84, 8); ctx.stroke();
+  ctx.fillStyle = 'rgba(6,24,17,0.88)'; rr(x, cy, w, 62, 8); ctx.fill();
+  ctx.strokeStyle = 'rgba(201,138,75,0.4)'; rr(x, cy, w, 62, 8); ctx.stroke();
   text('KEEPER’S LOG', x + 12, cy + 13, 10.5, '#c98a4b', 'left', 700, 'Verdana, sans-serif');
-  G.log.slice(0, 4).forEach((entry, i) => {
+  G.log.slice(0, 3).forEach((entry, i) => {
     ctx.globalAlpha = 1 - i * 0.18;
     wrapText(entry.msg, x + 12, cy + 30 + i * 16.5, w - 24, 12, entry.color);
   });
   ctx.globalAlpha = 1;
-  cy += 92;
+  cy += 70;
   const bw2 = (w - 32) / 5;
   button(x, cy, bw2, 34, '💡 Hint', 'hint', false, 12);
   button(x + bw2 + 8, cy, bw2, 34, '🗺 Map', 'map', false, 12);
   button(x + (bw2 + 8) * 2, cy, bw2, 34, '📖 Album', 'album', G.phase === 'album', 12);
   button(x + (bw2 + 8) * 3, cy, bw2, 34, G.phase === 'pause' ? '▶ Resume' : '⏸ Pause', 'pause', false, 12);
-  button(x + (bw2 + 8) * 4, cy, bw2, 34, '☰ Wings', 'menu', false, 12);
+  button(x + (bw2 + 8) * 4, cy, bw2, 34, '🗺 Atlas', 'atlas', G.phase === 'atlas', 12);
   cy += 42;
-  text('WASD walk · Shift sprint · click tile to pathfind · C album', x + w / 2, cy + 6, 11, '#9fd8bc', 'center', 500, 'Verdana, sans-serif');
+  text('WASD walk · Shift sprint · click tile to pathfind · C album · G atlas', x + w / 2, cy + 6, 11, '#9fd8bc', 'center', 500, 'Verdana, sans-serif');
   text('R restart · P pause · M ' + (G.muted ? 'unmute' : 'mute') + ' · reach the marked Sun Gate', x + w / 2, cy + 22, 11, '#9fd8bc', 'center', 500, 'Verdana, sans-serif');
 }
 function wrapText(str, x, y, maxW, size, color) {
@@ -1381,8 +1608,84 @@ function drawMenu() {
   });
   G.buttons.push({ x: x + 30, y: y + h - 130, w: w - 60, h: 52, act: 'album' });
   text('🛠 ' + UPGRADES.map(u => `${u.icon}${'●'.repeat(upgradeLevel(save, u.id))}${'○'.repeat(u.max - upgradeLevel(save, u.id))}`).join('  ') + `   ✿ bank ${save.seeds} sun-seeds`, x + w / 2, y + h - 66, 12.5, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
-  button(x + 36, y + h - 54, 288, 44, '▶  ENTER THE VAULTS', 'start', true);
-  button(x + 336, y + h - 54, 188, 44, '☀  DAILY SEED', 'daily');
+  button(x + 36, y + h - 54, 196, 44, '▶  ENTER WING', 'start', true);
+  button(x + 240, y + h - 54, 132, 44, '🗺  ATLAS (G)', 'atlas');
+  button(x + 380, y + h - 54, 144, 44, '☀  DAILY SEED', 'daily');
+}
+// The Conservatory Atlas: all eight wings as glass domes on a winding
+// keeper's path — biome, stars, best time/score and unlock progression
+// at a glance. Click a dome to choose that wing; Enter to walk it.
+function drawAtlas() {
+  const x = 40, y = 78, w = 844, h = 606;
+  panelBox(x, y, w, h);
+  text('🗺  THE CONSERVATORY ATLAS', x + w / 2, y + 38, 34, '#ffe9a8', 'center', 700);
+  const totalStars = LEVELS.reduce((n, _, i) => n + (save.best[i] ? save.best[i].stars : 0), 0);
+  text(`eight hedge wings · five biomes · ★ ${totalStars}/24 stars · campaign ★ ${save.campaign.toLocaleString('en-US')} · 📖 herbarium ${Object.keys(save.album).length}/${RELICS.length} · 🏆 ${Object.keys(save.ach).length}/${ACHIEVEMENTS.length} achievements`,
+    x + w / 2, y + 68, 13, '#9fd8bc', 'center', 600, 'Verdana, sans-serif');
+  const nodeXY = ATLAS_NODES.map(n => [x + 96 + n.x * (w - 192), y + 92 + n.y * 320]);
+  // the keeper's path winding dome to dome
+  ctx.save();
+  ctx.strokeStyle = 'rgba(127,208,138,0.75)'; ctx.lineWidth = 4; ctx.lineCap = 'round'; ctx.setLineDash([2, 11]);
+  ctx.beginPath();
+  nodeXY.forEach(([nx, ny], i) => { if (i === 0) ctx.moveTo(nx, ny); else ctx.quadraticCurveTo((nodeXY[i - 1][0] + nx) / 2, (nodeXY[i - 1][1] + ny) / 2 + (i % 2 ? 26 : -26), nx, ny); });
+  ctx.stroke(); ctx.setLineDash([]);
+  ctx.restore();
+  LEVELS.forEach((lv, i) => {
+    const [cx, cy] = nodeXY[i];
+    const locked = i >= save.unlocked;
+    const best = save.best[i];
+    const biome = biomeForWing(i);
+    const sel = G.level === i;
+    const R = 50;
+    ctx.save();
+    if (locked) ctx.globalAlpha = 0.55;
+    // glass dome
+    const dome = ctx.createLinearGradient(cx, cy - R, cx, cy + R * 0.5);
+    dome.addColorStop(0, `hsla(${biome.hedgeHue},65%,62%,0.95)`);
+    dome.addColorStop(1, `hsla(${biome.hedgeHue},55%,30%,0.95)`);
+    ctx.fillStyle = dome;
+    ctx.beginPath(); ctx.arc(cx, cy, R, Math.PI, 0); ctx.lineTo(cx + R, cy + 16); ctx.lineTo(cx - R, cy + 16); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = sel ? '#ffd76a' : 'rgba(201,138,75,0.9)'; ctx.lineWidth = sel ? 4 : 2.2;
+    ctx.beginPath(); ctx.arc(cx, cy, R, Math.PI, 0); ctx.lineTo(cx + R, cy + 16); ctx.lineTo(cx - R, cy + 16); ctx.closePath(); ctx.stroke();
+    // dome ribs + finial sun
+    ctx.strokeStyle = 'rgba(234,255,242,0.45)'; ctx.lineWidth = 1.8;
+    for (const f of [-0.62, -0.3, 0, 0.3, 0.62]) {
+      ctx.beginPath(); ctx.moveTo(cx + f * R * 1.55, cy + 16);
+      ctx.quadraticCurveTo(cx + f * R * 0.9, cy - R * 0.72, cx, cy - R + 4); ctx.stroke();
+    }
+    ctx.fillStyle = '#ffd76a'; ctx.beginPath(); ctx.arc(cx, cy - R - 7, 6, 0, TAU); ctx.fill();
+    // hedge silhouette inside + wing numeral
+    ctx.fillStyle = `hsla(${biome.hedgeHue},60%,20%,0.85)`;
+    for (let b = 0; b < 5; b++) {
+      const bh = hash2(i, b, 17);
+      ctx.beginPath(); ctx.ellipse(cx - 34 + b * 17, cy + 8 - bh * 14, 13, 9 + bh * 8, 0, 0, TAU); ctx.fill();
+    }
+    text(lv.name.split(' · ')[0], cx, cy - 16, 21, '#ffffff', 'center', 700, 'Verdana, sans-serif');
+    if (locked) text('🔒', cx, cy + 2, 20, '#ffffff', 'center', 400, 'Verdana, sans-serif');
+    else if (best) text('★'.repeat(best.stars) + '☆'.repeat(3 - best.stars), cx, cy + 3, 15, '#ffd76a', 'center', 700, 'Verdana, sans-serif');
+    ctx.restore();
+    // name + record under the dome
+    text(lv.name.split(' · ')[1], cx, cy + 34, 13.5, sel ? '#ffe9a8' : '#eafff2', 'center', 700, 'Verdana, sans-serif');
+    text(locked ? 'clear the wing before' : `${biome.name} · ${lv.w}×${lv.h} · par ${fmtTime(lv.par)}`,
+      cx, cy + 52, 10.5, '#9fd8bc', 'center', 500, 'Verdana, sans-serif');
+    text(locked ? '' : best ? `best ${fmtTime(best.time)} · ★ ${best.score.toLocaleString('en-US')}` : 'not yet cleared',
+      cx, cy + 67, 10.5, best ? '#ffd76a' : '#8aa89a', 'center', 600, 'Verdana, sans-serif');
+    if (!locked) G.buttons.push({ x: cx - 78, y: cy - 66, w: 156, h: 140, act: 'atlaslevel:' + i });
+  });
+  // controls row: difficulty, daily seed, enter, back
+  const cy2 = y + h - 104;
+  text('DIFFICULTY', x + 36, cy2 - 12, 11, '#c98a4b', 'left', 700, 'Verdana, sans-serif');
+  DIFFS.forEach((d, i) => button(x + 36 + i * 162, cy2, 152, 38, d.name, 'diff:' + i, G.diff === i, 12.5));
+  text(`${diff().blurb} · score ×${diff().scoreMul}`,
+    x + 36, cy2 + 54, 12, '#9fd8bc', 'left', 500, 'Verdana, sans-serif');
+  text('⚙ Pippa races every wing · ☀ sunbeam gates cycle — switches hold them open',
+    x + 36, cy2 + 74, 12, '#ffb8e8', 'left', 500, 'Verdana, sans-serif');
+  text('🛠 ' + UPGRADES.map(u => `${u.icon}${'●'.repeat(upgradeLevel(save, u.id))}${'○'.repeat(u.max - upgradeLevel(save, u.id))}`).join('  ') + `   ✿ bank ${save.seeds} sun-seeds`,
+    x + w - 36, cy2 - 12, 12.5, '#ffe9a8', 'right', 700, 'Verdana, sans-serif');
+  button(x + w - 36 - 300, cy2, 176, 38, '▶ ENTER ' + LEVELS[G.level].name.split(' · ')[0], 'start', true, 13);
+  button(x + w - 36 - 112, cy2, 112, 38, '☰ MENU', 'menu', false, 12.5);
+  button(x + w - 36 - 300, cy2 + 46, 176, 34, '☀ DAILY SEED', 'daily', false, 12.5);
+  button(x + w - 36 - 112, cy2 + 46, 112, 34, '📖 ALBUM', 'album', false, 12.5);
 }
 function drawWin() {
   const info = G.winInfo; if (!info) return;
@@ -1406,15 +1709,17 @@ function drawWin() {
     ['🗝 gates', G.gatesOpened + ' opened · ' + G.keysFound + ' keys found', diff().name + ' · score ×' + diff().scoreMul],
     ['📖 relics', G.relicsFound + ' found · album ' + Object.keys(save.album).length + '/' + RELICS.length,
       G.quest && G.quest.rewarded ? '🌱 Bramble quest ✓' : '🌱 quest ' + questProgress() + '/' + (G.quest ? G.quest.target : 0)],
+    ['⚙ race', info.raceWon ? `beat Pippa — she was ${Math.round(pippaProgress() * 100)}% there` : `Pippa won by ${info.raceMargin}s`,
+      info.raceWon ? 'race bonus +' + info.raceBonus : '☀ switches held ' + G.switchesPressed + '×'],
   ];
   rows.forEach((r, i) => {
-    const ry = y + 218 + i * 29;
+    const ry = y + 212 + i * 27;
     if (i % 2 === 0) { ctx.fillStyle = 'rgba(255,233,168,0.07)'; rr(x + 40, ry - 15, w - 80, 30, 7); ctx.fill(); }
     text(r[0], x + 58, ry, 14.5, '#9fd8bc', 'left', 700, 'Verdana, sans-serif');
     text(r[1], x + 210, ry, 14.5, '#eafff2', 'left', 600, 'Verdana, sans-serif');
     text(r[2], x + w - 58, ry, 13, '#ffd76a', 'right', 600, 'Verdana, sans-serif');
   });
-  text('SCORE  ' + info.score.toLocaleString('en-US') + `   ·   ✿ +${info.seedsBanked} sun-seeds banked (bank ${save.seeds})`, x + w / 2, y + 402, 20, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
+  text('SCORE  ' + info.score.toLocaleString('en-US') + `   ·   ✿ +${info.seedsBanked} sun-seeds banked (bank ${save.seeds})`, x + w / 2, y + 408, 20, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
   // the keeper's upgrade bench: spend banked sun-seeds between wings
   text('🛠  UPGRADE BENCH — spend sun-seeds, keep them forever', x + w / 2, y + 428, 13.5, '#c98a4b', 'center', 700, 'Verdana, sans-serif');
   UPGRADES.forEach((u, i) => {
@@ -1487,8 +1792,8 @@ function drawToasts() {
 }
 function drawPause() {
   ctx.fillStyle = 'rgba(4,16,11,0.55)'; ctx.fillRect(VIEW.x, VIEW.y, VIEW.w, VIEW.h);
-  const x = VIEW.x + VIEW.w / 2 - 270, y = 168;
-  panelBox(x, y, 540, 396);
+  const x = VIEW.x + VIEW.w / 2 - 270, y = 146;
+  panelBox(x, y, 540, 442);
   text('⏸ PAUSED — KEEPER’S HANDBOOK', x + 270, y + 38, 23, '#ffe9a8', 'center', 700, 'Verdana, sans-serif');
   text(`⏱ ${fmtTime(G.timer)} · 👣 ${G.moves} steps · ★ ${Math.round(G.score)} · 🗺 ${exploredPct()}% mapped`, x + 270, y + 68, 14, '#cfe8da', 'center', 600, 'Verdana, sans-serif');
   const help = [
@@ -1503,10 +1808,12 @@ function drawPause() {
     '🌱 Old Bramble gives a quest each wing; return for the reward',
     '📖 twelve relics hide three to a wing — C opens the herbarium',
     '🌸 weather turns every 30s and bends sight, combo, stamina',
-    'R restart · P pause · M mute · reach the marked SUN GATE',
+    '⚙ Pippa the Pruner-Bot races you — beat her for a race bonus',
+    '☀ sunbeam gates cycle shut; brass sun-switches hold them open',
+    '🗺 G — Conservatory Atlas · R restart · P pause · M mute',
   ];
   help.forEach((line, i) => text(line, x + 270, y + 98 + i * 23, 13.5, i % 2 ? '#cfe8da' : '#eafff2', 'center', 500, 'Verdana, sans-serif'));
-  button(x + 140, y + 330, 260, 44, '▶  RESUME (P)', 'pause', true);
+  button(x + 140, y + 376, 260, 44, '▶  RESUME (P)', 'pause', true);
 }
 
 function draw() {
@@ -1524,6 +1831,7 @@ function draw() {
   else if (G.phase === 'pause') drawPause();
   else if (G.phase === 'map') drawMapOverlay();
   else if (G.phase === 'album') drawAlbum();
+  else if (G.phase === 'atlas') drawAtlas();
   drawToasts();
 }
 
@@ -1539,6 +1847,12 @@ function doAction(act) {
     sfx('click');
   }
   else if (act === 'menu') { G.phase = 'menu'; }
+  else if (act === 'atlas') {
+    if (G.phase === 'atlas') G.phase = G.prevPhase === 'atlas' ? 'menu' : (G.prevPhase || 'menu');
+    else { G.prevPhase = G.phase; G.phase = 'atlas'; }
+    sfx('click');
+  }
+  else if (act.startsWith('atlaslevel:')) { const n = +act.slice(11); G.daily = false; startLevel(n, BASE_SEED + n * 7919); G.phase = 'atlas'; sfx('click'); }
   else if (act === 'start') { G.daily = false; startLevel(G.level, BASE_SEED + G.level * 7919 + Math.floor(Math.random() * 100000)); G.phase = 'play'; sfx('hint'); }
   else if (act === 'daily') {
     const now = new Date();
@@ -1567,9 +1881,10 @@ addEventListener('keydown', (e) => {
   if (k === 'm') { G.muted = !G.muted; log(G.muted ? 'Sound muted.' : 'Sound on.', '#9fd8bc'); }
   else if (k === 'h') useHint();
   else if (k === 'c') doAction('album');
+  else if (k === 'g') doAction('atlas'); // G for the garden atlas (A is WASD-left)
   else if (k === 'tab') doAction('map');
   else if (k === 'p' || k === 'escape') {
-    if (G.phase === 'map' || G.phase === 'album') G.phase = G.phase === 'album' ? (G.prevPhase || 'play') : 'play';
+    if (G.phase === 'map' || G.phase === 'album' || G.phase === 'atlas') G.phase = G.phase === 'map' ? 'play' : (G.prevPhase && G.prevPhase !== 'atlas' ? G.prevPhase : 'menu');
     else doAction('pause');
   }
   else if (k === 'r' && (G.phase === 'play' || G.phase === 'dead' || G.phase === 'win' || G.phase === 'pause')) doAction('restart');
@@ -1638,8 +1953,8 @@ function stageSave() {
   save.upgrades = { lantern: 2, boots: 1, compass: 2, heart: 1 };
   save.best = { 0: { time: 58, score: 2100, stars: 3 }, 1: { time: 81, score: 2600, stars: 3 },
     2: { time: 104, score: 3200, stars: 2 }, 3: { time: 128, score: 3900, stars: 3 },
-    4: { time: 149, score: 4400, stars: 2 } };
-  save.ach = { 'first-gate': true, orchid: true, 'pollen-chain': true, cartographer: true, swift: true, portal: true, quest: true, relic: true };
+    4: { time: 149, score: 4400, stars: 2 }, 5: { time: 172, score: 5100, stars: 3 } };
+  save.ach = { 'first-gate': true, orchid: true, 'pollen-chain': true, cartographer: true, swift: true, portal: true, quest: true, relic: true, rival: true, sunswitch: true };
   save.album = {};
   RELICS.slice(0, 8).forEach(r => { save.album[r.id] = true; });
   save.campaign = 18450;
@@ -1673,6 +1988,33 @@ function placeItemNear(type, dx, dy, pred) {
   G.explored.add(nk); G.visible.add(nk);
   return item;
 }
+function placeRivalAt(frac) {
+  if (!G.rival) return;
+  const sol = G.maze.solution;
+  G.rival.idx = clamp(Math.floor(sol.length * frac), 0, sol.length - 2);
+  const [rx, ry] = sol[G.rival.idx];
+  G.rival.x = rx; G.rival.y = ry; G.rival.px = rx; G.rival.py = ry;
+  G.rival.wait = 0; G.rival.finished = false;
+  G.explored.add(key2(rx, ry)); G.visible.add(key2(rx, ry));
+}
+function stageSunbeam(dx, dy, closed, sdx, sdy) {
+  // move one sunbeam gate beside Wren (closed and glowing for the shot)
+  // and its brass sun-switch within reach, links kept honest
+  const entry = [...G.sunbeams.entries()][0];
+  if (!entry) return;
+  const [oldK, beam] = entry;
+  const nx = clamp(G.player.x + dx, 0, G.maze.w - 1), ny = clamp(G.player.y + dy, 0, G.maze.h - 1);
+  const nk = key2(nx, ny);
+  if (nk === key2(G.player.x, G.player.y) || G.gates.has(nk)) return;
+  G.sunbeams.delete(oldK);
+  beam.holdUntil = 0;
+  beam.offset = closed ? ((7 - (G.timer % 10)) + 10) % 10 : ((2 - (G.timer % 10)) + 10) % 10;
+  G.sunbeams.set(nk, beam);
+  G.items.delete(nk);
+  G.explored.add(nk); G.visible.add(nk);
+  const sw = placeItemNear('sunswitch', sdx ?? -dx, sdy ?? dy + 1);
+  if (sw) sw.link = nk;
+}
 function stageShot(name) {
   stageSave();
   if (name === 'cover') {
@@ -1698,6 +2040,10 @@ function stageShot(name) {
       sub: `reward: ★${QUEST_REWARD.score} · ♥ +1 · ✿ +${QUEST_REWARD.bankedSeeds} banked seeds. Portals? Step in, mind the dizzy.”` };
     log('🌱 Quest: ' + G.quest.label + ` — ${questProgress()}/${G.quest.target}.`, '#b8e8a8');
     log('🌸 Petal Rain: combo chains linger twice as long.', '#bfe8ff');
+    placeRivalAt(0.56);
+    stageSunbeam(4, 0, true, -4, -2);
+    log('⚙ Pippa is just ahead — beat her to the Sun Gate for ★600!', '#ffb8e8');
+    log('☀ A sunbeam gate cycles shut ahead — its brass switch holds it open.', '#ffe9a8');
     log('Golden hint trail lit — Sun Gate that way.', '#ffe9a8');
     burst(G.player.x, G.player.y, '#ffd76a', 16);
     floater(G.player.x, G.player.y, 'chain ×5', '#ffe9a8');
@@ -1714,6 +2060,9 @@ function stageShot(name) {
     placeItemNear('portal', -3, 2);
     placeItemNear('relic', 4, 2);
     G.quest.accepted = true;
+    placeRivalAt(0.68);
+    stageSunbeam(3, 3, true, -4, 1);
+    log('⚙ Pippa races ahead through the mist — the race bar never lies.', '#ffb8e8');
     log('☁️ Glass Mist: sight thins — trust the cartographer’s map.', '#bfe8ff');
     log('⚜ The Brass Guardian has your scent — run!', '#ff9a8a');
     log('Sun-seed chain ×8! The conservatory applauds in leaves.', '#ffd76a');
@@ -1731,6 +2080,7 @@ function stageShot(name) {
     const { dist } = bfs(G.maze, ex, ey, null);
     for (const [k, d] of dist) if (d <= 18) G.explored.add(k);
     updateVisibility(); snapCamera();
+    placeRivalAt(0.84);
     G.phase = 'play';
     winLevel();
     G.toasts = [];
@@ -1742,7 +2092,8 @@ function stageShot(name) {
     G.weatherIdx = 1; // sunbeam
     G.quest.accepted = true;
     placeItemNear('portal', 3, -2);
-    G.phase = 'menu';
+    placeRivalAt(0.47);
+    G.phase = 'atlas'; G.prevPhase = 'menu';
   }
   G.started = true;
   window.__shotReady = true;
@@ -1767,6 +2118,6 @@ function frame(now) {
 }
 requestAnimationFrame(frame);
 
-window.__verdigris = { G, save, startLevel, doAction, useHint, clickPath, exploredPct, LEVELS, DIFFS, UPGRADES, RELICS, WEATHERS, questProgress, questDone, talkToNpc, weather };
+window.__verdigris = { G, save, startLevel, doAction, useHint, clickPath, exploredPct, LEVELS, DIFFS, UPGRADES, RELICS, WEATHERS, questProgress, questDone, talkToNpc, weather, playerProgress, pippaProgress };
 document.getElementById('status').textContent =
-  'Verdigris Vaults loaded. WASD or arrows to walk, Shift to sprint, click a mapped tile to pathfind, H for a hint trail, Tab for the full map, C for the herbarium album. Step through moon portals, take Old Bramble’s quest, and reach the marked Sun Gate.';
+  'Verdigris Vaults loaded. WASD or arrows to walk, Shift to sprint, click a mapped tile to pathfind, H for a hint trail, Tab for the full map, C for the herbarium album, G for the Conservatory Atlas. Race Pippa the Pruner-Bot, hold sunbeam gates open with brass switches, step through moon portals, take Old Bramble’s quest, and reach the marked Sun Gate.';
