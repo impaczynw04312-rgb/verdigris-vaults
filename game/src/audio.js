@@ -50,6 +50,11 @@ export function createSfx(isSilent) {
       case 'achieve': [659, 880].forEach((f, i) => tone(f, 0.25, 'triangle', 0.09, null, i * 0.1)); break;
       case 'dead': [392, 330, 262, 196].forEach((f, i) => tone(f, 0.4, 'triangle', 0.1, null, i * 0.18)); break;
       case 'win': [523, 659, 784, 1046, 784, 1046, 1318].forEach((f, i) => tone(f, 0.42, 'triangle', 0.11, null, i * 0.13)); break;
+      case 'portal': [392, 587, 880, 1174].forEach((f, i) => tone(f, 0.34, 'sine', 0.09, f * 1.5, i * 0.07)); break;
+      case 'relic': [1046, 1318, 1568].forEach((f, i) => tone(f, 0.36, 'triangle', 0.1, null, i * 0.09)); break;
+      case 'talk': tone(330, 0.12, 'triangle', 0.09); tone(415, 0.14, 'triangle', 0.09, null, 0.11); break;
+      case 'quest': [523, 784, 1046, 1318].forEach((f, i) => tone(f, 0.4, 'triangle', 0.11, null, i * 0.11)); break;
+      case 'weather': tone(587, 0.5, 'sine', 0.05, 880); break;
       case 'steam': tone(1200, 0.3, 'sawtooth', 0.025, 2400); break;
     }
   }
